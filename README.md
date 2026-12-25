@@ -1,5 +1,12 @@
 # Tidepost Delta
 
+[![make.fun](https://make.fun/badge/best-open-world-game-20261224-0000.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000)
+[![rank](https://make.fun/badge/best-open-world-game-20261224-0000/Cz-xx/tidepost-delta/rank.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000/leaderboard)
+[![reward](https://make.fun/badge/best-open-world-game-20261224-0000/Cz-xx/tidepost-delta/reward.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000)
+
+Built for the [make.fun](https://make.fun/bounty/best-open-world-game-20261224-0000) open world game bounty.
+
+
 An open-world mail route across a river delta — a complete browser game in one
 self-contained file (`game/index.html`). Everything is drawn with Canvas and
 sounded with WebAudio: no images, no fonts, no libraries, no network requests.
