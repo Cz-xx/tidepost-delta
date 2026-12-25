@@ -1,0 +1,1919 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tidepost Delta — an open-world mail route</title>
+<meta name="description" content="Tidepost Delta: a hand-drawn open-world browser game. Cross a river delta on foot and by boat, deliver seven letters between marsh, pine ridge, salt flats, sunken shrine and market town, ride the tide, and read the map.">
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#0d2b33; }
+  #game { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; cursor:crosshair; }
+  #status { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Tidepost Delta, an open-world game about delivering letters across a river delta on foot and by boat"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* ================================================================
+   TIDEPOST DELTA
+   An open-world mail route across a river delta.
+   Everything is drawn with Canvas and sounded with WebAudio:
+   no images, no fonts, no libraries, no network requests.
+
+   You are the tide-post courier. Seven letters, seven neighbours,
+   one delta that changes with the tide and the hour. Cross it on
+   foot over paths and bridges, or take the boat from any dock and
+   sail the channels. Shallow cuts open to the boat at high tide
+   and to your boots at low tide. Deliver every letter before the
+   festival bell, and gather tide shells along the way.
+
+   Controls: WASD / arrows move · E talk, board, step ashore ·
+   Shift hurry · M map · H help · N sound · Esc pause.
+   Mouse: click to walk or sail there, click people and docks to
+   use them, click the minimap for the full map.
+   ================================================================ */
+
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+const statusEl = document.getElementById('status');
+let VW = 1280, VH = 720, DPR = 1;
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  VW = window.innerWidth; VH = window.innerHeight;
+  cvs.width = Math.round(VW * DPR); cvs.height = Math.round(VH * DPR);
+}
+window.addEventListener('resize', resize); resize();
+
+/* ---------------- deterministic randomness ---------------- */
+function hash2(x, y) {
+  let h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+  return h - Math.floor(h);
+}
+function mulberry(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const dist2 = (x1, y1, x2, y2) => { const dx = x2 - x1, dy = y2 - y1; return dx * dx + dy * dy; };
+function segDist(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const L2 = dx * dx + dy * dy || 1;
+  let t = ((px - ax) * dx + (py - ay) * dy) / L2;
+  t = clamp(t, 0, 1);
+  const cx = ax + dx * t, cy = ay + dy * t;
+  return Math.hypot(px - cx, py - cy);
+}
+function polyDist(px, py, pts) {
+  let m = 1e9;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const d = segDist(px, py, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);
+    if (d < m) m = d;
+  }
+  return m;
+}
+function smoothNoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  return lerp(
+    lerp(hash2(xi, yi), hash2(xi + 1, yi), u),
+    lerp(hash2(xi, yi + 1), hash2(xi + 1, yi + 1), u), v);
+}
+
+/* ---------------- the world ----------------
+   3200 x 2400 world units. Rivers are polylines; the tile grid
+   (20px) is classified once at load: deep water, shallow cut,
+   sand, marsh, grass, pine ridge, salt flat, path, bridge, plaza. */
+const WORLD_W = 3200, WORLD_H = 2400, TILE = 20;
+const COLS = WORLD_W / TILE, ROWS = WORLD_H / TILE;
+
+// Main navigable channels (always deep enough for the boat).
+const RIVERS = [
+  // Great Channel: west sea -> Reedhaven -> shrine reach -> market -> east sea
+  [[-80, 1180], [320, 1120], [620, 1240], [900, 1080], [1180, 900], [1420, 760],
+   [1640, 640], [1900, 700], [2180, 860], [2440, 980], [2740, 940], [3280, 1040]],
+  // North branch up to the Sunken Shrine lagoon
+  [[1420, 760], [1500, 540], [1580, 380], [1700, 300]],
+  // South branch down through the marsh to Old Tam's dock
+  [[900, 1080], [860, 1400], [760, 1720], [820, 2050], [760, 2480]],
+  // Salt creek into the flats
+  [[2440, 980], [2520, 1300], [2620, 1620], [2760, 1900], [2900, 2480]],
+];
+// Shallow cuts: boat at high tide, mudflat on foot at low tide.
+const SHALLOWS = [
+  [[620, 1240], [520, 1520], [560, 1850], [700, 2100]],
+  [[1900, 700], [2050, 480], [2280, 420], [2500, 520]],
+  [[1180, 900], [1080, 620], [1150, 380], [1330, 300]],
+  [[2180, 860], [2240, 1180], [2380, 1450], [2620, 1620]],
+];
+// Land routes. Where a path crosses water it becomes a bridge.
+const PATHS = [
+  // Reedhaven -> pine ridge (via north bridge)
+  [[700, 980], [980, 860], [1250, 700], [1520, 560], [1850, 470], [2200, 430], [2480, 470]],
+  // Reedhaven -> marsh boardwalk south
+  [[700, 1080], [640, 1400], [600, 1750], [660, 2050]],
+  // Market town -> salt flats
+  [[2620, 900], [2680, 1250], [2720, 1600], [2780, 1880]],
+  // Market town -> pine ridge
+  [[2620, 860], [2580, 640], [2480, 470]],
+  // Reedhaven streets
+  [[560, 940], [860, 940]], [[700, 860], [700, 1100]],
+  // Market streets
+  [[2480, 820], [2780, 820]], [[2630, 720], [2630, 960]],
+  // Shrine causeway (stepping stones to the lagoon shore)
+  [[1580, 470], [1640, 400], [1700, 350]],
+];
+const LAKES = [
+  { x: 1700, y: 300, rx: 300, ry: 190 },   // shrine lagoon
+  { x: 420, y: 420, rx: 260, ry: 170 },    // heron mere, NW
+  { x: 2900, y: 420, rx: 240, ry: 160 },   // east mere
+];
+
+const T = { DEEP: 0, SHALLOW: 1, SAND: 2, MARSH: 3, GRASS: 4, PINE: 5, SALT: 6, PATH: 7, BRIDGE: 8, PLAZA: 9, ROCK: 10 };
+const tiles = new Uint8Array(COLS * ROWS);
+const tileVar = new Float32Array(COLS * ROWS);
+
+function biomeAt(x, y) {
+  const n = smoothNoise(x / 420, y / 420);
+  if (x > 2250 && y > 1350) return T.SALT;                    // salt flats SE
+  if (y < 620 && x > 1750) return T.PINE;                     // pine ridge NE
+  if (y < 560 && x < 1150) return T.PINE;                     // NW woods
+  if (x < 1150 && y > 1350) return T.MARSH;                   // reed marsh SW
+  if (n > 0.72 && y < 900) return T.PINE;
+  if (n < 0.3 && y > 1500) return T.MARSH;
+  return T.GRASS;
+}
+function buildTiles() {
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const x = c * TILE + TILE / 2, y = r * TILE + TILE / 2;
+      const i = r * COLS + c;
+      tileVar[i] = hash2(c * 3.7, r * 9.1);
+      let riverD = 1e9;
+      for (const rv of RIVERS) riverD = Math.min(riverD, polyDist(x, y, rv));
+      let lakeD = 1e9;
+      for (const L of LAKES) {
+        const d = Math.hypot((x - L.x) / L.rx, (y - L.y) / L.ry);
+        lakeD = Math.min(lakeD, d);
+      }
+      let shallowD = 1e9;
+      for (const s of SHALLOWS) shallowD = Math.min(shallowD, polyDist(x, y, s));
+      let pathD = 1e9;
+      for (const p of PATHS) pathD = Math.min(pathD, polyDist(x, y, p));
+      const wob = smoothNoise(x / 160, y / 160) * 46 - 23;
+      let t;
+      if (riverD < 74 + wob || lakeD < 0.92) t = T.DEEP;
+      else if (shallowD < 44 + wob * 0.6 || riverD < 104 + wob || lakeD < 1.08) t = T.SHALLOW;
+      else if (riverD < 132 + wob || lakeD < 1.22 || shallowD < 74) t = T.SAND;
+      else t = biomeAt(x, y);
+      // village + market ground
+      if (Math.hypot(x - 700, y - 980) < 215 && t !== T.DEEP && t !== T.SHALLOW) t = T.PLAZA;
+      if (Math.hypot(x - 2630, y - 840) < 235 && t !== T.DEEP && t !== T.SHALLOW) t = T.PLAZA;
+      if (pathD < 17) t = (t === T.DEEP || t === T.SHALLOW) ? T.BRIDGE : T.PATH;
+      tiles[i] = t;
+    }
+  }
+}
+buildTiles();
+function tileAt(x, y) {
+  const c = clamp(Math.floor(x / TILE), 0, COLS - 1);
+  const r = clamp(Math.floor(y / TILE), 0, ROWS - 1);
+  return tiles[r * COLS + c];
+}
+
+/* ---------------- places, people, letters ---------------- */
+const PLACES = [
+  { name: 'Reedhaven', x: 700, y: 980, kind: 'village' },
+  { name: 'Old Tam\u2019s Dock', x: 700, y: 2040, kind: 'dock' },
+  { name: 'Pine Ridge', x: 2480, y: 470, kind: 'ridge' },
+  { name: 'Salt Flats', x: 2780, y: 1880, kind: 'salt' },
+  { name: 'Sunken Shrine', x: 1700, y: 300, kind: 'shrine' },
+  { name: 'Brine Market', x: 2630, y: 840, kind: 'market' },
+  { name: 'Heron Mere', x: 420, y: 420, kind: 'mere' },
+  { name: 'Beacon Point', x: 320, y: 1035, kind: 'beacon' },
+];
+// Docks: stand here to board; sail here to step ashore.
+// land = where your boots go, water = where the boat floats.
+const DOCKS = [
+  { name: 'Reedhaven Dock', land: [760, 1120], water: [820, 1180] },
+  { name: 'Marsh Dock', land: [680, 2010], water: [780, 2030] },
+  { name: 'Shrine Landing', land: [1620, 455], water: [1645, 400] },
+  { name: 'Market Quay', land: [2560, 940], water: [2520, 1010] },
+  { name: 'Salt Creek Dock', land: [2720, 1780], water: [2660, 1700] },
+  { name: 'Pine Ferry', land: [2320, 560], water: [2280, 500] },
+  { name: 'Beacon Dock', land: [385, 1125], water: [305, 1150] },
+];
+const NPCS = [
+  { id: 'wren', name: 'Postmaster Wren', role: 'Reedhaven Post Office', x: 700, y: 905, coat: '#b5502f', hat: '#7a3b22', skin: '#e8b48c' },
+  { id: 'tam', name: 'Old Tam', role: 'Fisher of the South Marsh', x: 618, y: 2088, coat: '#31556b', hat: '#d9b45b', skin: '#c98d5f' },
+  { id: 'sella', name: 'Herbalist Sella', role: 'Pine Ridge', x: 2480, y: 505, coat: '#3e6b3a', hat: '#2c4a2a', skin: '#f0c49a' },
+  { id: 'bram', name: 'Saltmaster Bram', role: 'The Salt Flats', x: 2785, y: 1905, coat: '#8a6d3b', hat: '#e8e0cc', skin: '#a9713f' },
+  { id: 'io', name: 'Keeper Io', role: 'Sunken Shrine', x: 1700, y: 335, coat: '#4a4e8a', hat: '#d9d4f0', skin: '#e8c39a' },
+  { id: 'vale', name: 'Auctioneer Vale', role: 'Brine Market', x: 2630, y: 795, coat: '#7a2f4e', hat: '#2f2a33', skin: '#8a5a3b' },
+  { id: 'moss', name: 'Beacon Keeper Moss', role: 'Beacon Point', x: 362, y: 1012, coat: '#27566b', hat: '#b5502f', skin: '#e0a878' },
+  // neighbours who just talk
+  { id: 'pip', name: 'Pip', role: 'Reedhaven', x: 790, y: 1000, coat: '#c98a2d', hat: '#31556b', skin: '#f0c49a', chat: 'I counted forty-one herons before breakfast. The forty-second was a hat.' },
+  { id: 'una', name: 'Una the Net-Mender', role: 'Reedhaven', x: 605, y: 1025, coat: '#5b7a8a', hat: '#e8e0cc', skin: '#c98d5f', chat: 'Mind the shallow cuts, courier. At low tide they are soup; at high tide, a road.' },
+  { id: 'fen', name: 'Fen', role: 'Brine Market', x: 2725, y: 880, coat: '#3e6b3a', hat: '#d9b45b', skin: '#e8b48c', chat: 'Salt, shells, smoked eel! No? Then at least admire the awning. I sewed it myself.' },
+  { id: 'sol', name: 'Sol', role: 'Pine Ridge', x: 2405, y: 445, coat: '#8a4a2f', hat: '#2c4a2a', skin: '#a9713f', chat: 'Pine resin, pine tea, pine everything. The ridge provides, mostly pine.' },
+];
+const npcById = id => NPCS.find(n => n.id === id);
+
+// Seven letters. Each leg: talk to giver (receive), talk to receiver (deliver).
+// The receiver then hands you the next letter in the same conversation.
+const QUESTS = [
+  { from: 'wren', to: 'tam', title: 'A Letter for Old Tam',
+    give: ['Morning, courier. Festival week, and the delta is writing to itself again.',
+           'First letter is for Old Tam, down at the marsh dock. Follow the boardwalk south, or take the boat from Reedhaven Dock and ride the south branch.',
+           'Mind the tide clock. Shallow cuts are roads only when the water is up.'],
+    deliver: ['Wren\u2019s handwriting. I\u2019d know that scrawl through fog.',
+              'Ha! She wants my smoked eel recipe for the festival. Forty years she has asked. This year, maybe.'],
+    hint: 'South to Old Tam\u2019s Dock — boardwalk path, or boat down the south branch.' },
+  { from: 'tam', to: 'sella', title: 'Eel, Sealed with Thanks',
+    give: ['Take this back up the delta to Herbalist Sella on Pine Ridge, northeast.',
+           'Boat is quickest: north past Reedhaven, east along the Great Channel, then the Pine Ferry dock and a short climb.',
+           'Tell her the marsh cough is better. Her tea tastes like a swamp apologising, but it works.'],
+    deliver: ['From Tam? Then the cough tea worked, or he has finally written his will on a fish.',
+              'A recipe, sealed with eel oil. That man expresses affection exclusively through preserves.'],
+    hint: 'Northeast to Pine Ridge — sail the Great Channel to Pine Ferry, then climb.' },
+  { from: 'sella', to: 'bram', title: 'For the Saltmaster',
+    give: ['Now southeast, to Saltmaster Bram in the salt flats. He owes the ridge a winter of lamp oil.',
+           'Sail back to the Great Channel, east past Brine Market, then down the salt creek. Or walk the market road south.',
+           'If he offers you a salt crystal \u201cfor luck\u201d, take it. Refusing is a three-day argument.'],
+    deliver: ['Sella\u2019s seal. Lamp oil, lamp oil\u2026 everyone wants the flats to light their winter.',
+              'Fine. Tell her the first cart rolls at festival dawn. And take this crystal. For luck. No argument.'],
+    hint: 'Southeast to the Salt Flats — down the salt creek by boat, or the market road.' },
+  { from: 'bram', to: 'io', title: 'Salt for the Shrine',
+    give: ['This one goes north, to Keeper Io at the Sunken Shrine. Festival salt for the offering bowls.',
+           'The shrine sits in its lagoon. Sail the north branch and land at Shrine Landing, or walk the causeway stones.',
+           'Speak softly there. The water listens, and it repeats things.'],
+    deliver: ['Salt from the flats, carried over sweet water. The shrine thanks you, courier.',
+              'Bram still writes like he is shouting across a pan. Some things the tide cannot soften.'],
+    hint: 'North to the Sunken Shrine — sail the north branch to Shrine Landing.' },
+  { from: 'io', to: 'vale', title: 'The Shrine Replies',
+    give: ['Carry the shrine\u2019s blessing east to Auctioneer Vale in Brine Market. She opens the festival auction.',
+           'Down the north branch, east along the Great Channel to Market Quay. The current will help you.',
+           'If she tries to auction the blessing, remind her it is addressed to the whole delta.'],
+    deliver: ['The shrine\u2019s blessing, in person! Lot one of the festival, and not for sale, before you ask.',
+              'Io writes three words and the whole market goes quiet. That is presence. I charge extra for presence.'],
+    hint: 'East to Brine Market — sail the Great Channel to Market Quay.' },
+  { from: 'vale', to: 'moss', title: 'Light the Beacon',
+    give: ['West now, all the way to Beacon Point. Keeper Moss lights the festival beacon at dusk.',
+           'This letter is his lighting order, signed by the market, the shrine, and half the delta.',
+           'Sail the Great Channel west past Reedhaven. Beacon Dock is right below his tower.'],
+    deliver: ['The lighting order. Seven signatures and a salt stain. Official as it gets, out here.',
+              'At dusk the beacon answers the shrine bells. You have carried the whole delta in that satchel, courier.'],
+    hint: 'Far west to Beacon Point — sail the Great Channel to Beacon Dock.' },
+  { from: 'moss', to: 'wren', title: 'The Last Letter Home',
+    give: ['One more, and it is the best kind: home. This is for Postmaster Wren in Reedhaven.',
+           'Every keeper writes the post office at festival. She pretends not to wait for it. She waits.',
+           'East along the channel, courier. Then your satchel is empty and the festival is yours.'],
+    deliver: ['Moss\u2019s letter. He writes once a year and I read it eleven times. Do not tell him.',
+              'Seven letters, seven neighbours, one delta stitched back together. The festival bell is yours to ring, courier.'],
+    hint: 'East home to Reedhaven Post Office.' },
+];
+
+/* ---------------- scenery objects ---------------- */
+const rng = mulberry(20261224);
+const houses = [], trees = [], rocks = [], lanterns = [], stalls = [], signs = [], reeds = [];
+function landOK(x, y) { const t = tileAt(x, y); return t !== T.DEEP && t !== T.SHALLOW && t !== T.BRIDGE; }
+function addHouse(x, y, w, h, roof, wall, label) { houses.push({ x, y, w, h, roof, wall, label: label || '' }); }
+// Reedhaven stilt village
+addHouse(700, 855, 120, 84, '#b5502f', '#f2e3c2', 'POST OFFICE');
+addHouse(565, 905, 92, 70, '#31556b', '#e8d9b8');
+addHouse(845, 905, 96, 72, '#7a4a6b', '#f0e0c8');
+addHouse(580, 1035, 88, 66, '#3e6b3a', '#eadfc0');
+addHouse(830, 1030, 100, 74, '#c98a2d', '#f4e8cc');
+addHouse(700, 1115, 84, 62, '#27566b', '#e6d6ae');
+// Brine Market
+addHouse(2630, 725, 130, 88, '#7a2f4e', '#f2e3c2', 'AUCTION HALL');
+addHouse(2485, 775, 94, 70, '#31556b', '#eadfc0');
+addHouse(2785, 780, 98, 72, '#b5502f', '#f0e0c8');
+addHouse(2500, 925, 90, 66, '#3e6b3a', '#e8d9b8');
+addHouse(2770, 930, 96, 70, '#c98a2d', '#f4e8cc');
+// Pine ridge cabins, salt huts, marsh hut, shrine, beacon
+addHouse(2480, 420, 104, 74, '#4a3520', '#d9c49a', 'HERB HOUSE');
+addHouse(2370, 520, 82, 62, '#5b4030', '#e0cda6');
+addHouse(2790, 1830, 108, 76, '#e8e0cc', '#f6f1e2', 'SALT STORE');
+addHouse(2670, 1930, 84, 62, '#cbb98f', '#f0e8d8');
+addHouse(640, 2115, 88, 64, '#6b4a2f', '#e2d0aa', 'TAM\u2019S HUT');
+// market stalls with striped awnings
+for (const [x, y, c] of [[2555, 855, '#b5502f'], [2705, 855, '#31556b'], [2555, 935, '#c98a2d'], [2705, 935, '#3e6b3a'], [2630, 985, '#7a2f4e']])
+  stalls.push({ x, y, c });
+// trees by biome
+for (let i = 0; i < 5200 && trees.length < 980; i++) {
+  const x = 40 + rng() * (WORLD_W - 80), y = 40 + rng() * (WORLD_H - 80);
+  const t = tileAt(x, y);
+  if (t === T.DEEP || t === T.SHALLOW || t === T.PATH || t === T.BRIDGE || t === T.PLAZA || t === T.SALT) continue;
+  if (houses.some(h => Math.abs(h.x - x) < h.w / 2 + 46 && Math.abs(h.y - y) < h.h / 2 + 60)) continue;
+  if (NPCS.some(n => dist2(x, y, n.x, n.y) < 90 * 90)) continue;
+  const pine = t === T.PINE;
+  if (rng() > (pine ? 0.92 : t === T.MARSH ? 0.3 : 0.55)) continue;
+  trees.push({ x, y, s: 0.75 + rng() * 0.8, pine, ph: rng() * 6.28, tone: rng() });
+}
+for (let i = 0; i < 500 && rocks.length < 150; i++) {
+  const x = 30 + rng() * (WORLD_W - 60), y = 30 + rng() * (WORLD_H - 60);
+  const t = tileAt(x, y);
+  if (t === T.DEEP || t === T.PATH || t === T.BRIDGE || t === T.PLAZA) continue;
+  rocks.push({ x, y, s: 0.5 + rng() * 1.1, ph: rng() * 6.28 });
+}
+for (let i = 0; i < 3000 && reeds.length < 900; i++) {
+  const x = 20 + rng() * (WORLD_W - 40), y = 20 + rng() * (WORLD_H - 40);
+  if (tileAt(x, y) !== T.SHALLOW && tileAt(x, y) !== T.MARSH) continue;
+  reeds.push({ x, y, ph: rng() * 6.28, s: 0.7 + rng() * 0.7 });
+}
+for (const p of PLACES) lanterns.push({ x: p.x + 56, y: p.y + 30 });
+for (const d of DOCKS) lanterns.push({ x: d.land[0] + 26, y: d.land[1] - 18 });
+for (let i = 0; i < PATHS.length; i++) {
+  const pts = PATHS[i];
+  for (let j = 1; j < pts.length - 1; j += 2) lanterns.push({ x: pts[j][0] + 24, y: pts[j][1] + 14 });
+}
+signs.push({ x: 745, y: 985, text: 'REEDHAVEN' }, { x: 2685, y: 850, text: 'BRINE MARKET' },
+  { x: 2535, y: 480, text: 'PINE RIDGE' }, { x: 2835, y: 1895, text: 'SALT FLATS' },
+  { x: 420, y: 1085, text: 'BEACON PT' });
+// tide shells to gather
+const shells = [];
+{
+  const spots = [[520, 1320], [980, 1240], [1300, 820], [1560, 560], [1980, 820], [2320, 760],
+    [2560, 1120], [2900, 1500], [2500, 2050], [1900, 1500], [1400, 1750], [980, 2050],
+    [420, 1650], [300, 760], [760, 560], [1250, 420], [2050, 330], [2750, 330],
+    [3050, 760], [3050, 2050], [1650, 2150], [1150, 1500], [2150, 1250], [600, 2250]];
+  for (const [x, y] of spots) shells.push({ x, y, got: false, ph: rng() * 6.28 });
+}
+
+/* ---------------- terrain pre-render ---------------- */
+const TILE_COLORS = {
+  [T.DEEP]: ['#1e6b7e', '#1d687a', '#206e81'],
+  [T.SHALLOW]: ['#4f9ba6', '#53a0aa', '#4c97a2'],
+  [T.SAND]: ['#e7d09f', '#ead5a5', '#e3cb97'],
+  [T.MARSH]: ['#719c54', '#74a057', '#6d9851'],
+  [T.GRASS]: ['#80af57', '#84b45b', '#7cab53'],
+  [T.PINE]: ['#4e7b46', '#517f49', '#4b7743'],
+  [T.SALT]: ['#f0e6d2', '#f4ecd9', '#eadfc6'],
+  [T.PATH]: ['#d9bd85', '#e0c48d', '#d2b47a'],
+  [T.BRIDGE]: ['#a97c50', '#b08254', '#9d7448'],
+  [T.PLAZA]: ['#d8c096', '#dec69e', '#d0b78a'],
+  [T.ROCK]: ['#8a8d90', '#92969a', '#7f8387'],
+};
+const terrain = document.createElement('canvas');
+terrain.width = WORLD_W; terrain.height = WORLD_H;
+{
+  const g = terrain.getContext('2d');
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const i = r * COLS + c, t = tiles[i];
+      const cols = TILE_COLORS[t];
+      g.fillStyle = cols[Math.floor(tileVar[i] * 3) % 3];
+      g.fillRect(c * TILE - 1, r * TILE - 1, TILE + 2, TILE + 2);
+    }
+  }
+  // soft biome mottling
+  const mr = mulberry(777);
+  for (let i = 0; i < 2600; i++) {
+    const x = mr() * WORLD_W, y = mr() * WORLD_H, t = tileAt(x, y);
+    if (t === T.DEEP || t === T.SHALLOW) continue;
+    g.fillStyle = mr() > 0.5 ? 'rgba(255,255,240,0.05)' : 'rgba(30,60,30,0.06)';
+    g.beginPath(); g.ellipse(x, y, 26 + mr() * 70, 16 + mr() * 44, mr() * 3, 0, 6.29); g.fill();
+  }
+  // water depth shading + shoreline foam
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const t = tiles[r * COLS + c];
+      if (t !== T.DEEP && t !== T.SHALLOW) continue;
+      const x = c * TILE, y = r * TILE;
+      const nearLand = [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dc, dr]) => {
+        const cc = c + dc, rr = r + dr;
+        if (cc < 0 || rr < 0 || cc >= COLS || rr >= ROWS) return false;
+        const nt = tiles[rr * COLS + cc];
+        return nt !== T.DEEP && nt !== T.SHALLOW && nt !== T.BRIDGE;
+      });
+      if (nearLand) {
+        g.fillStyle = 'rgba(240,250,240,0.18)';
+        g.fillRect(x, y, TILE, 3); g.fillRect(x, y + TILE - 3, TILE, 3);
+        g.fillRect(x, y, 3, TILE); g.fillRect(x + TILE - 3, y, 3, TILE);
+      }
+    }
+  }
+  // salt pan geometry
+  g.strokeStyle = 'rgba(190,160,120,0.5)'; g.lineWidth = 3;
+  for (let i = 0; i < 26; i++) {
+    const x = 2350 + mr() * 760, y = 1420 + mr() * 880;
+    if (tileAt(x, y) !== T.SALT) continue;
+    g.strokeRect(x, y, 90 + mr() * 150, 60 + mr() * 110);
+    g.fillStyle = 'rgba(255,252,244,0.55)';
+    g.fillRect(x + 4, y + 4, 82 + mr() * 140, 52 + mr() * 100);
+  }
+  // plaza cobbles + path edge stones
+  for (let i = 0; i < 2400; i++) {
+    const x = mr() * WORLD_W, y = mr() * WORLD_H, t = tileAt(x, y);
+    if (t === T.PLAZA) {
+      g.fillStyle = 'rgba(150,120,80,0.35)';
+      g.beginPath(); g.ellipse(x, y, 5 + mr() * 6, 3 + mr() * 4, 0, 0, 6.29); g.fill();
+    } else if (t === T.PATH) {
+      g.fillStyle = 'rgba(160,128,84,0.4)';
+      g.fillRect(x, y, 4, 3);
+    } else if (t === T.GRASS || t === T.MARSH || t === T.PINE) {
+      // grass tufts and wildflowers
+      g.strokeStyle = 'rgba(46,90,40,0.55)'; g.lineWidth = 1.6;
+      for (let k = 0; k < 3; k++) {
+        g.beginPath(); g.moveTo(x + k * 3 - 3, y);
+        g.lineTo(x + k * 3 - 3 + (mr() * 4 - 2), y - 6 - mr() * 5); g.stroke();
+      }
+      if (mr() > 0.86) {
+        g.fillStyle = ['#f2d16b', '#e88ca0', '#f6f0e0', '#c9a0dc'][Math.floor(mr() * 4)];
+        g.beginPath(); g.arc(x + 6, y - 4, 2.6, 0, 6.29); g.fill();
+      }
+    }
+  }
+  // bridge planks
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (tiles[r * COLS + c] !== T.BRIDGE) continue;
+      const x = c * TILE, y = r * TILE;
+      g.fillStyle = 'rgba(90,60,34,0.55)';
+      g.fillRect(x, y + 2, TILE, 2); g.fillRect(x, y + TILE - 4, TILE, 2);
+      g.fillStyle = 'rgba(255,230,190,0.25)';
+      g.fillRect(x + 2, y + 6, TILE - 4, 2);
+    }
+  }
+  // docks: piers from land point toward water point
+  for (const d of DOCKS) {
+    const [lx, ly] = d.land, [wx, wy] = d.water;
+    g.strokeStyle = '#8a6540'; g.lineWidth = 30; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(lx, ly); g.lineTo(wx, wy); g.stroke();
+    g.strokeStyle = 'rgba(70,45,24,0.6)'; g.lineWidth = 3;
+    const steps = 7;
+    for (let i = 0; i <= steps; i++) {
+      const px = lerp(lx, wx, i / steps), py = lerp(ly, wy, i / steps);
+      const ang = Math.atan2(wy - ly, wx - lx) + Math.PI / 2;
+      g.beginPath();
+      g.moveTo(px + Math.cos(ang) * 15, py + Math.sin(ang) * 15);
+      g.lineTo(px - Math.cos(ang) * 15, py - Math.sin(ang) * 15);
+      g.stroke();
+    }
+    g.fillStyle = '#6e4f30';
+    for (const [px, py] of [[lx, ly], [wx, wy]]) {
+      g.beginPath(); g.arc(px, py, 7, 0, 6.29); g.fill();
+    }
+  }
+}
+
+/* ---------------- game state ---------------- */
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot');
+const G = {
+  mode: 'title',           // title | play | dialogue | map | pause | help | done
+  prevMode: 'play',
+  time: 0,                 // seconds played
+  dayT: 0.32,              // 0..1 day cycle (0.25 dawn, 0.5 noon, 0.75 dusk, 0/1 night)
+  tideT: 0.15,             // 0..1 tide cycle
+  quest: 0,                // index into QUESTS
+  carrying: false,         // holding the current letter?
+  delivered: 0,
+  shellsGot: 0,
+  dialogue: null,          // {npc, lines, idx, chars, onDone}
+  toast: '', toastT: 0,
+  shake: 0,
+  startedAt: 0,
+};
+const player = {
+  x: 700, y: 960, vx: 0, vy: 0, dir: 1, face: Math.PI / 2,
+  mode: 'foot',            // foot | boat
+  walkPh: 0, moving: false, clickTarget: null,
+};
+const boat = { x: DOCKS[0].water[0], y: DOCKS[0].water[1], angle: -0.6, dock: 0 };
+const cam = { x: player.x, y: player.y };
+const particles = [], ripples = [], birds = [];
+for (let i = 0; i < 26; i++) birds.push({ x: rng() * WORLD_W, y: rng() * WORLD_H, ph: rng() * 6.28, sp: 26 + rng() * 30, flock: Math.floor(rng() * 5) });
+const fireflies = [];
+for (let i = 0; i < 130; i++) fireflies.push({ x: rng() * WORLD_W, y: rng() * WORLD_H, ph: rng() * 6.28 });
+
+function tideLevel() { return 0.5 + 0.5 * Math.sin(G.tideT * Math.PI * 2 - Math.PI / 2); } // 0 low .. 1 high
+function tideName() {
+  const l = tideLevel(), rising = Math.cos(G.tideT * Math.PI * 2 - Math.PI / 2) > 0;
+  if (l > 0.82) return 'High tide';
+  if (l < 0.18) return 'Low tide';
+  return rising ? 'Tide rising' : 'Tide falling';
+}
+function dayName() {
+  const t = G.dayT;
+  if (t < 0.2 || t > 0.86) return 'Night';
+  if (t < 0.34) return 'Dawn';
+  if (t < 0.66) return 'Day';
+  return 'Dusk';
+}
+function objective() {
+  if (G.quest >= QUESTS.length) return null;
+  const q = QUESTS[G.quest];
+  const npc = npcById(G.carrying ? q.to : q.from);
+  return { q, npc, verb: G.carrying ? 'Deliver to' : 'Collect from' };
+}
+function toast(msg) { G.toast = msg; G.toastT = 4.2; statusEl.textContent = msg; }
+
+/* ---------------- audio (all synthesized) ---------------- */
+const AudioSys = {
+  ctx: null, master: null, muted: false,
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    try {
+      this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+      this.master = this.ctx.createGain(); this.master.gain.value = 0.5;
+      this.master.connect(this.ctx.destination);
+      this.ambient();
+    } catch (e) { /* no audio, game still plays */ }
+  },
+  ambient() {
+    const c = this.ctx;
+    const len = c.sampleRate * 2, buf = c.createBuffer(1, len, c.sampleRate);
+    const d = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) { const w = Math.random() * 2 - 1; last = (last + 0.02 * w) / 1.02; d[i] = last * 3.2; }
+    const src = c.createBufferSource(); src.buffer = buf; src.loop = true;
+    const f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 420;
+    const g = c.createGain(); g.gain.value = 0.16;
+    const lfo = c.createOscillator(); lfo.frequency.value = 0.09;
+    const lfoG = c.createGain(); lfoG.gain.value = 0.07;
+    lfo.connect(lfoG); lfoG.connect(g.gain);
+    src.connect(f); f.connect(g); g.connect(this.master);
+    src.start(); lfo.start();
+  },
+  tone(freq, dur, type, vol, when, slide) {
+    if (!this.ctx || this.muted) return;
+    const c = this.ctx, t0 = c.currentTime + (when || 0);
+    const o = c.createOscillator(), g = c.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t0);
+    if (slide) o.frequency.exponentialRampToValueAtTime(slide, t0 + dur);
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(vol || 0.16, t0 + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t0); o.stop(t0 + dur + 0.05);
+  },
+  pickup() { this.tone(880, 0.18, 'sine', 0.14); this.tone(1318, 0.26, 'sine', 0.11, 0.07); },
+  deliver() { [523, 659, 784, 1046].forEach((f, i) => this.tone(f, 0.5, 'triangle', 0.15, i * 0.1)); },
+  talk() { this.tone(660, 0.07, 'triangle', 0.05); },
+  splash() { this.tone(220, 0.25, 'sine', 0.07, 0, 90); },
+  bell() { this.tone(392, 1.6, 'sine', 0.2); this.tone(587, 1.2, 'sine', 0.08, 0.02); },
+  bird() { const f = 2200 + Math.random() * 900; this.tone(f, 0.14, 'sine', 0.025, 0, f * 1.3); },
+};
+
+/* ---------------- input ---------------- */
+const keys = {};
+let mouse = { x: 0, y: 0, down: false };
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+  if (keys[k]) return;
+  keys[k] = true;
+  if (e.isTrusted) AudioSys.init();
+  handleKey(k);
+});
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+cvs.addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+cvs.addEventListener('mousedown', e => {
+  mouse.x = e.clientX; mouse.y = e.clientY; mouse.down = true;
+  if (e.isTrusted) AudioSys.init();
+  handleClick(e.clientX, e.clientY);
+});
+window.addEventListener('mouseup', () => { mouse.down = false; });
+
+/* ---------------- movement & collision ---------------- */
+function passable(x, y, mode) {
+  const t = tileAt(x, y);
+  const tide = tideLevel();
+  if (mode === 'boat') {
+    if (t === T.DEEP) return true;
+    if (t === T.SHALLOW) return tide > 0.42;      // shallow cuts need water
+    return false;
+  }
+  if (t === T.DEEP) return false;
+  if (t === T.SHALLOW) return tide < 0.62;        // mudflat at low tide
+  return true;
+}
+function tryMove(ent, dx, dy, mode, radius) {
+  const r = radius || 13;
+  const ok = (x, y) =>
+    passable(x, y, mode) && passable(x - r, y, mode) && passable(x + r, y, mode) &&
+    passable(x, y - r * 0.6, mode) && passable(x, y + r * 0.6, mode) &&
+    x > 30 && x < WORLD_W - 30 && y > 30 && y < WORLD_H - 30 &&
+    !houses.some(h => Math.abs(h.x - x) < h.w / 2 + 8 && y > h.y - h.h / 2 - 6 && y < h.y + h.h / 2 + 16);
+  if (ok(ent.x + dx, ent.y + dy)) { ent.x += dx; ent.y += dy; return true; }
+  if (ok(ent.x + dx, ent.y)) { ent.x += dx; return true; }
+  if (ok(ent.x, ent.y + dy)) { ent.y += dy; return true; }
+  return false;
+}
+function nearestNPC(maxD) {
+  let best = null, bd = maxD * maxD;
+  for (const n of NPCS) {
+    const d = dist2(player.x, player.y, n.x, n.y);
+    if (d < bd) { bd = d; best = n; }
+  }
+  return best;
+}
+function nearestDock(maxD) {
+  let best = null, bd = maxD * maxD, bi = -1;
+  DOCKS.forEach((d, i) => {
+    const p = player.mode === 'boat' ? d.water : d.land;
+    const dd = dist2(player.x, player.y, p[0], p[1]);
+    if (dd < bd) { bd = dd; best = d; bi = i; }
+  });
+  return best ? { dock: best, index: bi } : null;
+}
+function interactPrompt() {
+  if (G.mode !== 'play') return null;
+  const npc0 = nearestNPC(86);
+  const nd0 = nearestDock(58);
+  if (nd0 && player.mode === 'foot' &&
+      (!npc0 || dist2(player.x, player.y, nd0.dock.land[0], nd0.dock.land[1]) <
+                dist2(player.x, player.y, npc0.x, npc0.y)))
+    return { label: 'Board the boat at ' + nd0.dock.name, act: () => boardBoat(nd0) };
+  const npc = npc0;
+  if (npc && player.mode === 'foot') return { label: 'Talk to ' + npc.name, act: () => talkTo(npc) };
+  const nd = nearestDock(110);
+  if (nd) {
+    if (player.mode === 'foot') return { label: 'Board the boat at ' + nd.dock.name, act: () => boardBoat(nd) };
+    return { label: 'Step ashore at ' + nd.dock.name, act: () => leaveBoat(nd) };
+  }
+  return null;
+}
+function boardBoat(nd) {
+  player.mode = 'boat';
+  player.x = nd.dock.water[0]; player.y = nd.dock.water[1];
+  boat.x = player.x; boat.y = player.y; boat.dock = nd.index;
+  player.clickTarget = null;
+  AudioSys.splash();
+  spawnParticles(player.x, player.y, 14, '#cfeef2');
+  toast('Aboard. Sail with WASD or click the water. Shift rows harder.');
+}
+function leaveBoat(nd) {
+  player.mode = 'foot';
+  boat.x = nd.dock.water[0]; boat.y = nd.dock.water[1]; boat.dock = nd.index;
+  player.x = nd.dock.land[0]; player.y = nd.dock.land[1];
+  player.clickTarget = null;
+  AudioSys.splash();
+  toast('Ashore at ' + nd.dock.name + '.');
+}
+function spawnParticles(x, y, n, color, spread) {
+  for (let i = 0; i < n; i++) {
+    particles.push({
+      x, y, vx: (Math.random() - 0.5) * (spread || 90), vy: -Math.random() * 70 - 10,
+      life: 0.7 + Math.random() * 0.7, t: 0, color, r: 2 + Math.random() * 3.4,
+    });
+  }
+}
+
+/* ---------------- dialogue & quests ---------------- */
+function startDialogue(npc, lines, onDone) {
+  G.mode = 'dialogue';
+  G.dialogue = { npc, lines, idx: 0, chars: 0, onDone };
+  AudioSys.talk();
+}
+function advanceDialogue() {
+  const d = G.dialogue;
+  if (!d) return;
+  const line = d.lines[d.idx];
+  if (d.chars < line.length) { d.chars = line.length; return; }
+  d.idx++; d.chars = 0;
+  AudioSys.talk();
+  if (d.idx >= d.lines.length) {
+    const cb = d.onDone;
+    G.dialogue = null;
+    G.mode = 'play';
+    if (cb) cb();
+  }
+}
+function talkTo(npc) {
+  const obj = objective();
+  if (obj && npc.id === obj.npc.id) {
+    const q = obj.q;
+    if (!G.carrying) {
+      startDialogue(npc, q.give, () => {
+        G.carrying = true;
+        toast('Letter collected: ' + q.title + '. ' + q.hint);
+        AudioSys.pickup();
+        spawnParticles(player.x, player.y - 20, 12, '#f2d16b');
+      });
+    } else {
+      startDialogue(npc, q.deliver, () => {
+        G.carrying = false;
+        G.delivered++;
+        G.quest++;
+        AudioSys.deliver();
+        spawnParticles(npc.x, npc.y - 30, 26, '#f2d16b', 140);
+        spawnParticles(npc.x, npc.y - 30, 16, '#e88ca0', 110);
+        if (G.quest >= QUESTS.length) {
+          AudioSys.bell();
+          G.mode = 'done';
+        } else {
+          const nq = QUESTS[G.quest];
+          toast('Delivered! ' + npc.name + ' has the next letter for you.');
+          // receiver immediately offers the next letter
+          setTimeout(() => { if (G.mode === 'play') talkTo(npc); }, 350);
+        }
+      });
+    }
+    return;
+  }
+  if (npc.chat) { startDialogue(npc, [npc.chat]); return; }
+  const lines = {
+    wren: ['The post office never sleeps during festival week. Neither, apparently, do I.'],
+    tam: ['Eels are running. Or hiding. With eels it is the same expression.'],
+    sella: ['Mind the ridge paths after rain. The pine roots are polished like banisters.'],
+    bram: ['Salt in the morning, salt at noon. The flats provide, and I supervise.'],
+    io: ['The shrine bells ring under water at high tide. Listen from the boat sometime.'],
+    vale: ['Lot twelve: one slightly haunted teapot. The market is a theatre, courier.'],
+    moss: ['Beacon oil, beacon wick, beacon patience. Two of three are in stock.'],
+  };
+  startDialogue(npc, lines[npc.id] || ['Safe travels, courier.']);
+}
+function handleKey(k) {
+  if (G.mode === 'title') {
+    if (k === 'enter' || k === ' ' || k === 'e') startGame();
+    return;
+  }
+  if (G.mode === 'done') {
+    if (k === 'enter' || k === 'r') resetGame();
+    return;
+  }
+  if (k === 'n') { AudioSys.muted = !AudioSys.muted; toast(AudioSys.muted ? 'Sound off' : 'Sound on'); return; }
+  if (G.mode === 'dialogue') {
+    if (k === 'e' || k === ' ' || k === 'enter') advanceDialogue();
+    return;
+  }
+  if (k === 'm' || k === 'tab') { G.mode = G.mode === 'map' ? 'play' : 'map'; return; }
+  if (k === 'h') { G.mode = G.mode === 'help' ? 'play' : 'help'; return; }
+  if (k === 'escape' || k === 'p') {
+    G.mode = (G.mode === 'pause' || G.mode === 'map' || G.mode === 'help') ? 'play' : 'pause';
+    return;
+  }
+  if (G.mode !== 'play') return;
+  if (k === 'e' || k === ' ') {
+    const p = interactPrompt();
+    if (p) p.act();
+  }
+}
+function startGame() {
+  G.mode = 'play';
+  G.startedAt = G.time;
+  toast('Collect the first letter from Postmaster Wren, just north of you.');
+}
+function resetGame() {
+  G.quest = 0; G.carrying = false; G.delivered = 0; G.shellsGot = 0;
+  G.time = 0; G.dayT = 0.32; G.tideT = 0.15;
+  player.x = 700; player.y = 960; player.mode = 'foot'; player.clickTarget = null;
+  boat.x = DOCKS[0].water[0]; boat.y = DOCKS[0].water[1];
+  shells.forEach(s => { s.got = false; });
+  G.mode = 'title';
+}
+function screenToWorld(sx, sy) {
+  return { x: cam.x + (sx - VW / 2), y: cam.y + (sy - VH / 2) };
+}
+function handleClick(sx, sy) {
+  if (G.mode === 'title') {
+    // start button
+    if (sx > VW / 2 - 150 && sx < VW / 2 + 150 && sy > VH * 0.66 && sy < VH * 0.66 + 58) startGame();
+    return;
+  }
+  if (G.mode === 'done') {
+    if (sx > VW / 2 - 150 && sx < VW / 2 + 150 && sy > VH * 0.72 && sy < VH * 0.72 + 54) resetGame();
+    return;
+  }
+  if (G.mode === 'dialogue') { advanceDialogue(); return; }
+  if (G.mode === 'map' || G.mode === 'help' || G.mode === 'pause') { G.mode = 'play'; return; }
+  if (G.mode !== 'play') return;
+  // minimap click opens full map
+  const mm = minimapRect();
+  if (sx >= mm.x && sx <= mm.x + mm.w && sy >= mm.y && sy <= mm.y + mm.h) { G.mode = 'map'; return; }
+  const w = screenToWorld(sx, sy);
+  const npc = nearestNPC(96);
+  if (npc && dist2(w.x, w.y, npc.x, npc.y) < 70 * 70 && player.mode === 'foot') { talkTo(npc); return; }
+  const nd = nearestDock(120);
+  if (nd) {
+    const p = player.mode === 'boat' ? nd.dock.water : nd.dock.land;
+    if (dist2(w.x, w.y, p[0], p[1]) < 80 * 80) {
+      if (player.mode === 'foot') boardBoat(nd); else leaveBoat(nd);
+      return;
+    }
+  }
+  player.clickTarget = { x: clamp(w.x, 30, WORLD_W - 30), y: clamp(w.y, 30, WORLD_H - 30) };
+}
+
+/* ---------------- update ---------------- */
+let birdTimer = 3;
+function update(dt) {
+  G.time += dt;
+  if (G.toastT > 0) G.toastT -= dt;
+  const playing = ['play', 'dialogue', 'map'].includes(G.mode);
+  if (playing && !SHOT) {
+    G.dayT = (G.dayT + dt / 300) % 1;       // 5-minute day
+    G.tideT = (G.tideT + dt / 110) % 1;     // ~2-minute tide
+  }
+  // particles & ripples always drift
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i]; p.t += dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 130 * dt;
+    if (p.t > p.life) particles.splice(i, 1);
+  }
+  for (let i = ripples.length - 1; i >= 0; i--) {
+    ripples[i].t += dt;
+    if (ripples[i].t > 1.4) ripples.splice(i, 1);
+  }
+  for (const b of birds) {
+    b.x += Math.cos(b.ph) * b.sp * dt + 14 * dt;
+    b.y += Math.sin(b.ph + G.time * 0.3) * 12 * dt;
+    if (b.x > WORLD_W + 80) { b.x = -80; b.y = rng() * WORLD_H; }
+  }
+  birdTimer -= dt;
+  if (birdTimer < 0) { birdTimer = 4 + Math.random() * 7; if (dayName() !== 'Night') AudioSys.bird(); }
+  if (G.mode === 'dialogue' && G.dialogue) {
+    G.dialogue.chars = Math.min(G.dialogue.lines[G.dialogue.idx].length, G.dialogue.chars + dt * 55);
+  }
+  if (G.mode !== 'play') { updateCamera(dt); return; }
+
+  // movement input
+  let mx = 0, my = 0;
+  if (keys['a'] || keys['arrowleft']) mx -= 1;
+  if (keys['d'] || keys['arrowright']) mx += 1;
+  if (keys['w'] || keys['arrowup']) my -= 1;
+  if (keys['s'] || keys['arrowdown']) my += 1;
+  if (mx || my) player.clickTarget = null;
+  else if (player.clickTarget) {
+    const dx = player.clickTarget.x - player.x, dy = player.clickTarget.y - player.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 14) player.clickTarget = null;
+    else { mx = dx / d; my = dy / d; }
+  }
+  const hurry = keys['shift'];
+  const onPath = tileAt(player.x, player.y) === T.PATH || tileAt(player.x, player.y) === T.BRIDGE || tileAt(player.x, player.y) === T.PLAZA;
+  let speed = player.mode === 'boat' ? (hurry ? 335 : 235) : (hurry ? 285 : 195);
+  if (player.mode === 'foot' && onPath) speed *= 1.18;
+  if (player.mode === 'foot' && tileAt(player.x, player.y) === T.SHALLOW) speed *= 0.55;
+  if (player.mode === 'foot' && tileAt(player.x, player.y) === T.MARSH) speed *= 0.82;
+  player.moving = !!(mx || my);
+  if (player.moving) {
+    const L = Math.hypot(mx, my) || 1;
+    const vx = mx / L * speed, vy = my / L * speed;
+    const before = { x: player.x, y: player.y };
+    tryMove(player, vx * dt, vy * dt, player.mode, player.mode === 'boat' ? 16 : 12);
+    if (Math.abs(player.x - before.x) + Math.abs(player.y - before.y) < 0.01 && player.clickTarget) {
+      // blocked: give up on this click rather than grind
+      player.clickTarget = null;
+    }
+    player.face = Math.atan2(my, mx);
+    if (mx) player.dir = mx > 0 ? 1 : -1;
+    player.walkPh += dt * (hurry ? 13 : 9.5);
+    if (player.mode === 'boat') {
+      boat.x = player.x; boat.y = player.y;
+      boat.angle = lerpAngle(boat.angle, player.face, dt * 3.2);
+      if (Math.random() < dt * 22) ripples.push({ x: player.x - Math.cos(boat.angle) * 34, y: player.y - Math.sin(boat.angle) * 34, t: 0, r: 10 });
+    } else if (tileAt(player.x, player.y) === T.SHALLOW && Math.random() < dt * 8) {
+      ripples.push({ x: player.x, y: player.y + 10, t: 0, r: 6 });
+    }
+  }
+  // shells
+  for (const s of shells) {
+    if (!s.got && dist2(player.x, player.y, s.x, s.y) < 42 * 42) {
+      s.got = true; G.shellsGot++;
+      AudioSys.pickup();
+      spawnParticles(s.x, s.y - 8, 12, '#f6c9d4');
+      toast('Tide shell gathered (' + G.shellsGot + ' of ' + shells.length + ').');
+    }
+  }
+  updateCamera(dt);
+}
+function lerpAngle(a, b, t) {
+  let d = (b - a) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return a + d * clamp(t, 0, 1);
+}
+function updateCamera(dt) {
+  const tx = clamp(player.x, VW / 2 - 160, WORLD_W - VW / 2 + 160);
+  const ty = clamp(player.y, VH / 2 - 120, WORLD_H - VH / 2 + 120);
+  const k = SHOT ? 1 : clamp(dt * 4.5, 0, 1);
+  cam.x = lerp(cam.x, tx, k);
+  cam.y = lerp(cam.y, ty, k);
+}
+
+/* ---------------- drawing helpers ---------------- */
+function rr(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+function panel(g, x, y, w, h, alpha) {
+  g.save();
+  g.shadowColor = 'rgba(10,30,36,0.35)'; g.shadowBlur = 14; g.shadowOffsetY = 4;
+  g.fillStyle = 'rgba(253,248,232,' + (alpha === undefined ? 0.94 : alpha) + ')';
+  rr(g, x, y, w, h, 14); g.fill();
+  g.shadowColor = 'transparent';
+  g.strokeStyle = 'rgba(122,84,44,0.55)'; g.lineWidth = 2;
+  rr(g, x, y, w, h, 14); g.stroke();
+  g.restore();
+}
+function wrapText(g, text, x, y, maxW, lineH, maxLines) {
+  const words = text.split(' ');
+  let line = '', lines = 0;
+  for (const w of words) {
+    const test = line ? line + ' ' + w : w;
+    if (g.measureText(test).width > maxW && line) {
+      g.fillText(line, x, y + lines * lineH); lines++;
+      if (maxLines && lines >= maxLines) return lines;
+      line = w;
+    } else line = test;
+  }
+  if (line) { g.fillText(line, x, y + lines * lineH); lines++; }
+  return lines;
+}
+const FONT = '"Avenir Next","Segoe UI",system-ui,-apple-system,sans-serif';
+const SERIF = 'Georgia,"Times New Roman",serif';
+
+function drawHouse(g, h) {
+  const x = h.x - h.w / 2, y = h.y - h.h / 2;
+  // stilts over wet ground
+  g.fillStyle = 'rgba(90,62,36,0.85)';
+  for (const sx of [x + 8, x + h.w - 14]) g.fillRect(sx, y + h.h - 4, 7, 20);
+  // shadow
+  g.fillStyle = 'rgba(20,40,30,0.22)';
+  g.beginPath(); g.ellipse(h.x + 8, y + h.h + 14, h.w * 0.56, 13, 0, 0, 6.29); g.fill();
+  // walls
+  g.fillStyle = h.wall;
+  rr(g, x, y + 16, h.w, h.h - 8, 5); g.fill();
+  g.strokeStyle = 'rgba(110,78,44,0.5)'; g.lineWidth = 2;
+  rr(g, x, y + 16, h.w, h.h - 8, 5); g.stroke();
+  // timber lines
+  g.strokeStyle = 'rgba(140,105,62,0.35)'; g.lineWidth = 2;
+  for (let i = 1; i < 4; i++) {
+    g.beginPath(); g.moveTo(x + h.w * i / 4, y + 22); g.lineTo(x + h.w * i / 4, y + h.h + 4); g.stroke();
+  }
+  // roof: two slopes with ridge
+  g.fillStyle = h.roof;
+  g.beginPath();
+  g.moveTo(x - 12, y + 26); g.lineTo(h.x, y - 28); g.lineTo(x + h.w + 12, y + 26);
+  g.closePath(); g.fill();
+  g.fillStyle = 'rgba(255,255,255,0.18)';
+  g.beginPath(); g.moveTo(x - 12, y + 26); g.lineTo(h.x, y - 28); g.lineTo(h.x, y + 26); g.closePath(); g.fill();
+  g.fillStyle = 'rgba(0,0,0,0.13)';
+  g.beginPath(); g.moveTo(h.x, y - 28); g.lineTo(x + h.w + 12, y + 26); g.lineTo(h.x, y + 26); g.closePath(); g.fill();
+  g.strokeStyle = 'rgba(60,35,20,0.45)'; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(x - 12, y + 26); g.lineTo(h.x, y - 28); g.lineTo(x + h.w + 12, y + 26); g.stroke();
+  // door + windows (warm at dusk)
+  const lit = dayName() === 'Dusk' || dayName() === 'Night';
+  g.fillStyle = '#6e4a2c';
+  rr(g, h.x - 11, y + h.h - 34, 22, 42, 8); g.fill();
+  g.fillStyle = '#f2d16b'; g.beginPath(); g.arc(h.x + 6, y + h.h - 14, 2.6, 0, 6.29); g.fill();
+  for (const wx of [x + 16, x + h.w - 34]) {
+    g.fillStyle = lit ? '#ffd97a' : '#9fc6cf';
+    rr(g, wx, y + 34, 18, 20, 3); g.fill();
+    g.strokeStyle = 'rgba(110,78,44,0.7)'; g.lineWidth = 2;
+    rr(g, wx, y + 34, 18, 20, 3); g.stroke();
+    g.beginPath(); g.moveTo(wx + 9, y + 34); g.lineTo(wx + 9, y + 54); g.stroke();
+  }
+  if (h.label) {
+    g.font = '700 12px ' + FONT;
+    const w = g.measureText(h.label).width + 18;
+    g.fillStyle = '#7a542c';
+    rr(g, h.x - w / 2, y + h.h + 12, w, 20, 5); g.fill();
+    g.fillStyle = '#fdf6df'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(h.label, h.x, y + h.h + 22);
+  }
+}
+function drawTree(g, t) {
+  const sway = Math.sin(G.time * 0.9 + t.ph) * 2.2;
+  g.fillStyle = 'rgba(20,45,28,0.25)';
+  g.beginPath(); g.ellipse(t.x + 7, t.y + 5, 20 * t.s, 7 * t.s, 0, 0, 6.29); g.fill();
+  g.strokeStyle = '#6e4a2c'; g.lineWidth = 5 * t.s; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(t.x, t.y + 4); g.lineTo(t.x + sway * 0.4, t.y - 18 * t.s); g.stroke();
+  if (t.pine) {
+    const greens = ['#2c5a38', '#356b42', '#417a4b'];
+    for (let i = 0; i < 3; i++) {
+      const w = (34 - i * 8) * t.s, yy = t.y - (16 + i * 17) * t.s;
+      g.fillStyle = greens[i];
+      g.beginPath();
+      g.moveTo(t.x - w + sway * (i + 1) * 0.5, yy);
+      g.lineTo(t.x + sway * (i + 1) * 0.5, yy - 30 * t.s);
+      g.lineTo(t.x + w + sway * (i + 1) * 0.5, yy);
+      g.closePath(); g.fill();
+    }
+  } else {
+    const cols = t.tone > 0.82 ? ['#c97b3d', '#d98e47', '#e5a558'] :
+      t.tone > 0.62 ? ['#7fae56', '#8fbc62', '#a5cc7d'] : ['#4d7f3e', '#5d9049', '#71a557'];
+    for (let i = 0; i < 3; i++) {
+      g.fillStyle = cols[i];
+      g.beginPath();
+      g.arc(t.x + sway + (i - 1) * 13 * t.s, t.y - (30 + (i === 1 ? 12 : 0)) * t.s, (19 - Math.abs(i - 1) * 3) * t.s, 0, 6.29);
+      g.fill();
+    }
+    g.fillStyle = 'rgba(255,255,230,0.18)';
+    g.beginPath(); g.arc(t.x + sway - 7 * t.s, t.y - 44 * t.s, 10 * t.s, 0, 6.29); g.fill();
+  }
+}
+function drawPerson(g, x, y, opts) {
+  const o = Object.assign({ coat: '#31556b', hat: '#d9b45b', skin: '#e8b48c', dir: 1, walkPh: 0, moving: false, satchel: false, scale: 1 }, opts);
+  const s = o.scale;
+  const bob = o.moving ? Math.abs(Math.sin(o.walkPh)) * 3 : Math.sin(G.time * 2 + x * 0.01) * 0.8;
+  const legSwing = o.moving ? Math.sin(o.walkPh) * 7 : 0;
+  g.fillStyle = 'rgba(20,40,30,0.28)';
+  g.beginPath(); g.ellipse(x, y + 15 * s, 13 * s, 4.5 * s, 0, 0, 6.29); g.fill();
+  // legs + boots
+  g.strokeStyle = '#4a3a2c'; g.lineWidth = 5 * s; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(x - 4 * s, y + 2 * s); g.lineTo(x - 4 * s + legSwing * s, y + 14 * s); g.stroke();
+  g.beginPath(); g.moveTo(x + 4 * s, y + 2 * s); g.lineTo(x + 4 * s - legSwing * s, y + 14 * s); g.stroke();
+  // coat body
+  g.fillStyle = o.coat;
+  g.beginPath();
+  g.moveTo(x - 11 * s, y + 6 * s - bob);
+  g.quadraticCurveTo(x - 12 * s, y - 16 * s - bob, x, y - 18 * s - bob);
+  g.quadraticCurveTo(x + 12 * s, y - 16 * s - bob, x + 11 * s, y + 6 * s - bob);
+  g.quadraticCurveTo(x, y + 10 * s - bob, x - 11 * s, y + 6 * s - bob);
+  g.fill();
+  // belt + scarf
+  g.fillStyle = 'rgba(40,26,16,0.55)';
+  g.fillRect(x - 10 * s, y - 2 * s - bob, 20 * s, 3.4 * s);
+  g.fillStyle = '#e8e0cc';
+  g.beginPath(); g.ellipse(x, y - 17 * s - bob, 7.5 * s, 3.6 * s, 0, 0, 6.29); g.fill();
+  if (o.satchel) {
+    g.fillStyle = '#8a5a30';
+    rr(g, x + (o.dir > 0 ? 6 : -19) * s, y - 9 * s - bob, 13 * s, 15 * s, 3 * s); g.fill();
+    g.fillStyle = '#fdf6df';
+    g.save();
+    g.translate(x + (o.dir > 0 ? 12.5 : -12.5) * s, y - 11 * s - bob);
+    g.rotate(o.dir * 0.24);
+    g.fillRect(-6 * s, -4 * s, 12 * s, 8 * s);
+    g.strokeStyle = '#b5502f'; g.lineWidth = 1.4 * s;
+    g.beginPath(); g.moveTo(-6 * s, -4 * s); g.lineTo(0, 1 * s); g.lineTo(6 * s, -4 * s); g.stroke();
+    g.restore();
+  }
+  // head + hat
+  g.fillStyle = o.skin;
+  g.beginPath(); g.arc(x, y - 26 * s - bob, 8.6 * s, 0, 6.29); g.fill();
+  g.fillStyle = o.hat;
+  g.beginPath(); g.ellipse(x, y - 31 * s - bob, 13.5 * s, 4.2 * s, 0, 0, 6.29); g.fill();
+  g.beginPath();
+  g.moveTo(x - 8 * s, y - 31 * s - bob);
+  g.quadraticCurveTo(x, y - 44 * s - bob, x + 8 * s, y - 31 * s - bob);
+  g.closePath(); g.fill();
+  // eyes
+  g.fillStyle = '#2c2118';
+  g.beginPath(); g.arc(x + o.dir * 3.4 * s - 2.6 * s, y - 25 * s - bob, 1.25 * s, 0, 6.29); g.fill();
+  g.beginPath(); g.arc(x + o.dir * 3.4 * s + 2.6 * s, y - 25 * s - bob, 1.25 * s, 0, 6.29); g.fill();
+}
+function drawBoat(g, x, y, angle, withPlayer) {
+  g.save();
+  g.translate(x, y); g.rotate(angle);
+  // wake shadow / hull reflection
+  g.fillStyle = 'rgba(10,50,60,0.3)';
+  g.beginPath(); g.ellipse(3, 7, 46, 15, 0, 0, 6.29); g.fill();
+  // hull
+  const grad = g.createLinearGradient(-44, 0, 48, 0);
+  grad.addColorStop(0, '#7a4a26'); grad.addColorStop(0.5, '#9a6535'); grad.addColorStop(1, '#7a4a26');
+  g.fillStyle = grad;
+  g.beginPath();
+  g.moveTo(-44, 0);
+  g.quadraticCurveTo(-30, -17, 8, -16);
+  g.quadraticCurveTo(40, -13, 50, 0);
+  g.quadraticCurveTo(40, 13, 8, 16);
+  g.quadraticCurveTo(-30, 17, -44, 0);
+  g.fill();
+  g.strokeStyle = '#5d3a1e'; g.lineWidth = 2.4; g.stroke();
+  // inner deck + benches + cargo
+  g.fillStyle = '#c49a62';
+  g.beginPath();
+  g.moveTo(-34, 0);
+  g.quadraticCurveTo(-22, -11, 8, -10.5);
+  g.quadraticCurveTo(32, -8, 40, 0);
+  g.quadraticCurveTo(32, 8, 8, 10.5);
+  g.quadraticCurveTo(-22, 11, -34, 0);
+  g.fill();
+  g.fillStyle = '#8a5f36';
+  g.fillRect(-24, -10, 6, 20); g.fillRect(14, -10, 6, 20);
+  g.fillStyle = '#b5502f'; rr(g, -38, -7, 12, 14, 3); g.fill();
+  g.fillStyle = '#fdf6df'; g.fillRect(-35, -4, 7, 5);
+  // lantern at the prow
+  const lit = dayName() === 'Dusk' || dayName() === 'Night' || dayName() === 'Dawn';
+  g.strokeStyle = '#5d3a1e'; g.lineWidth = 2.4;
+  g.beginPath(); g.moveTo(38, 0); g.lineTo(44, -14); g.stroke();
+  if (lit) {
+    const rg = g.createRadialGradient(44, -16, 2, 44, -16, 46);
+    rg.addColorStop(0, 'rgba(255,214,120,0.75)'); rg.addColorStop(1, 'rgba(255,214,120,0)');
+    g.fillStyle = rg; g.beginPath(); g.arc(44, -16, 46, 0, 6.29); g.fill();
+  }
+  g.fillStyle = lit ? '#ffd97a' : '#e8dcc0';
+  rr(g, 39, -21, 10, 11, 3); g.fill();
+  g.strokeStyle = '#5d3a1e'; g.lineWidth = 1.6; rr(g, 39, -21, 10, 11, 3); g.stroke();
+  g.restore();
+  if (withPlayer) {
+    drawPerson(g, x - Math.cos(angle) * 4, y - Math.sin(angle) * 4 - 8, {
+      coat: '#b5502f', hat: '#f2e3c2', skin: '#e8b48c',
+      dir: Math.cos(angle) >= 0 ? 1 : -1, moving: player.moving, walkPh: player.walkPh * 0.55, satchel: G.carrying,
+    });
+    // oar
+    if (player.moving) {
+      const dip = Math.sin(player.walkPh * 0.55) * 8;
+      g.strokeStyle = '#6e4a2c'; g.lineWidth = 3.4; g.lineCap = 'round';
+      g.beginPath();
+      g.moveTo(x + 4, y - 14);
+      g.lineTo(x - 22 - dip, y + 20);
+      g.stroke();
+    }
+  }
+}
+function drawShrine(g) {
+  const x = 1700, y = 320;
+  // stone island + steps into the lagoon
+  g.fillStyle = '#9aa39b';
+  g.beginPath(); g.ellipse(x, y + 26, 118, 44, 0, 0, 6.29); g.fill();
+  g.fillStyle = '#aeb8ac';
+  g.beginPath(); g.ellipse(x, y + 16, 98, 36, 0, 0, 6.29); g.fill();
+  for (let i = 0; i < 5; i++) {
+    g.fillStyle = i % 2 ? '#98a29a' : '#a8b2a4';
+    g.beginPath(); g.ellipse(x - 60 + i * 30, y + 58 + (i % 2) * 10, 17, 8, 0, 0, 6.29); g.fill();
+  }
+  // pillars, two fallen
+  for (const [px, ph] of [[-72, 96], [-38, 122], [38, 122], [72, 96]]) {
+    g.fillStyle = '#c9cfc2';
+    g.fillRect(x + px - 9, y + 8 - ph, 18, ph);
+    g.fillStyle = '#dde2d4'; g.fillRect(x + px - 12, y + 2 - ph, 24, 10);
+    g.fillStyle = 'rgba(90,110,90,0.4)';
+    g.fillRect(x + px - 9, y - ph * 0.4, 18, 6);
+  }
+  g.save(); g.translate(x + 96, y + 34); g.rotate(0.5);
+  g.fillStyle = '#bcc4b4'; g.fillRect(-8, -44, 16, 52); g.restore();
+  // lintel + hanging bells + offering bowls
+  g.fillStyle = '#d4dacb';
+  rr(g, x - 92, y - 128, 184, 20, 6); g.fill();
+  g.strokeStyle = 'rgba(90,110,90,0.5)'; g.lineWidth = 2;
+  rr(g, x - 92, y - 128, 184, 20, 6); g.stroke();
+  for (const bx of [-56, 0, 56]) {
+    g.strokeStyle = '#7a6a4a'; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(x + bx, y - 108); g.lineTo(x + bx, y - 88); g.stroke();
+    g.fillStyle = '#d9b45b';
+    g.beginPath();
+    g.moveTo(x + bx - 8, y - 72); g.quadraticCurveTo(x + bx, y - 94, x + bx + 8, y - 72);
+    g.closePath(); g.fill();
+  }
+  for (const bx of [-44, 0, 44]) {
+    g.fillStyle = '#8a5a30';
+    g.beginPath(); g.ellipse(x + bx, y + 12, 15, 6, 0, 0, 6.29); g.fill();
+    g.fillStyle = '#f6f1e2';
+    g.beginPath(); g.ellipse(x + bx, y + 9, 11, 4, 0, 0, 6.29); g.fill();
+  }
+  // prayer ribbons
+  const cols = ['#e88ca0', '#f2d16b', '#7fb5c9', '#a5cc7d'];
+  for (let i = 0; i < 12; i++) {
+    const rx = x - 84 + i * 15, sway = Math.sin(G.time * 1.6 + i) * 4;
+    g.strokeStyle = cols[i % 4]; g.lineWidth = 3.4; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(rx, y - 108);
+    g.quadraticCurveTo(rx + sway, y - 88, rx + sway * 1.6, y - 70 - (i % 3) * 6);
+    g.stroke();
+  }
+}
+function drawBeacon(g) {
+  const x = 305, y = 1005;
+  g.fillStyle = 'rgba(20,40,30,0.25)';
+  g.beginPath(); g.ellipse(x + 10, y + 66, 52, 13, 0, 0, 6.29); g.fill();
+  // striped tower
+  for (let i = 0; i < 5; i++) {
+    g.fillStyle = i % 2 ? '#f2e3c2' : '#b5502f';
+    const w = 58 - i * 6, yy = y + 62 - i * 34;
+    g.beginPath();
+    g.moveTo(x - w / 2, yy); g.lineTo(x - (w - 6) / 2, yy - 34);
+    g.lineTo(x + (w - 6) / 2, yy - 34); g.lineTo(x + w / 2, yy);
+    g.closePath(); g.fill();
+  }
+  // lamp room
+  const lit = dayName() !== 'Day';
+  g.fillStyle = '#2f3a42'; rr(g, x - 20, y - 132, 40, 30, 4); g.fill();
+  g.fillStyle = lit ? '#ffe9a8' : '#bcd6dc';
+  rr(g, x - 14, y - 127, 28, 20, 3); g.fill();
+  g.fillStyle = '#b5502f';
+  g.beginPath(); g.moveTo(x - 26, y - 132); g.lineTo(x, y - 156); g.lineTo(x + 26, y - 132); g.closePath(); g.fill();
+  if (lit) {
+    const sweep = G.time * 0.5;
+    for (const off of [0, Math.PI]) {
+      const a = sweep + off;
+      const grad = g.createLinearGradient(x, y - 117, x + Math.cos(a) * 340, y - 117 + Math.sin(a) * 340);
+      grad.addColorStop(0, 'rgba(255,233,168,0.4)'); grad.addColorStop(1, 'rgba(255,233,168,0)');
+      g.fillStyle = grad;
+      g.beginPath();
+      g.moveTo(x, y - 117);
+      g.lineTo(x + Math.cos(a - 0.09) * 340, y - 117 + Math.sin(a - 0.09) * 340);
+      g.lineTo(x + Math.cos(a + 0.09) * 340, y - 117 + Math.sin(a + 0.09) * 340);
+      g.closePath(); g.fill();
+    }
+  }
+}
+function drawStall(g, s) {
+  g.fillStyle = 'rgba(20,40,30,0.22)';
+  g.beginPath(); g.ellipse(s.x + 5, s.y + 30, 52, 11, 0, 0, 6.29); g.fill();
+  g.fillStyle = '#8a6540'; rr(g, s.x - 44, s.y + 2, 88, 28, 4); g.fill();
+  // goods
+  const goods = ['#e88ca0', '#f2d16b', '#a5cc7d', '#e07a4a', '#7fb5c9'];
+  for (let i = 0; i < 7; i++) {
+    g.fillStyle = goods[i % 5];
+    g.beginPath(); g.arc(s.x - 34 + i * 11.5, s.y + 4 - (i % 2) * 5, 6.5, 0, 6.29); g.fill();
+  }
+  g.strokeStyle = '#6e4a2c'; g.lineWidth = 4; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(s.x - 46, s.y + 28); g.lineTo(s.x - 46, s.y - 26); g.stroke();
+  g.beginPath(); g.moveTo(s.x + 46, s.y + 28); g.lineTo(s.x + 46, s.y - 26); g.stroke();
+  // striped awning
+  for (let i = 0; i < 6; i++) {
+    g.fillStyle = i % 2 ? '#fdf6df' : s.c;
+    g.beginPath();
+    g.moveTo(s.x - 54 + i * 18, s.y - 22);
+    g.lineTo(s.x - 42 + i * 18, s.y - 44);
+    g.lineTo(s.x - 24 + i * 18, s.y - 44);
+    g.lineTo(s.x - 36 + i * 18, s.y - 22);
+    g.closePath(); g.fill();
+  }
+}
+function drawLantern(g, l) {
+  g.strokeStyle = '#5d4630'; g.lineWidth = 3.4; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(l.x, l.y + 12); g.lineTo(l.x, l.y - 26); g.stroke();
+  g.beginPath(); g.moveTo(l.x, l.y - 26); g.lineTo(l.x + 10, l.y - 26); g.stroke();
+  const lit = dayName() === 'Dusk' || dayName() === 'Night' || dayName() === 'Dawn';
+  if (lit) {
+    const rg = g.createRadialGradient(l.x + 10, l.y - 18, 2, l.x + 10, l.y - 18, 52);
+    rg.addColorStop(0, 'rgba(255,214,120,0.65)'); rg.addColorStop(1, 'rgba(255,214,120,0)');
+    g.fillStyle = rg; g.beginPath(); g.arc(l.x + 10, l.y - 18, 52, 0, 6.29); g.fill();
+  }
+  g.fillStyle = lit ? '#ffd97a' : '#e8dcc0';
+  rr(g, l.x + 4, l.y - 25, 12, 14, 4); g.fill();
+  g.strokeStyle = '#5d4630'; g.lineWidth = 1.8; rr(g, l.x + 4, l.y - 25, 12, 14, 4); g.stroke();
+}
+
+
+function drawWindmill(g) {
+  const x = 2050, y = 1620;
+  g.fillStyle = 'rgba(20,40,30,0.22)';
+  g.beginPath(); g.ellipse(x + 10, y + 74, 56, 13, 0, 0, 6.29); g.fill();
+  g.fillStyle = '#e8dcc0';
+  g.beginPath();
+  g.moveTo(x - 34, y + 72); g.lineTo(x - 22, y - 66); g.lineTo(x + 22, y - 66); g.lineTo(x + 34, y + 72);
+  g.closePath(); g.fill();
+  g.strokeStyle = 'rgba(110,78,44,0.5)'; g.lineWidth = 2; g.stroke();
+  g.fillStyle = '#7a4a6b';
+  g.beginPath(); g.moveTo(x - 30, y - 64); g.lineTo(x, y - 102); g.lineTo(x + 30, y - 64); g.closePath(); g.fill();
+  g.fillStyle = '#6e4a2c'; rr(g, x - 11, y + 34, 22, 38, 8); g.fill();
+  const lit = dayName() === 'Dusk' || dayName() === 'Night';
+  g.fillStyle = lit ? '#ffd97a' : '#9fc6cf';
+  rr(g, x - 9, y - 34, 18, 20, 3); g.fill();
+  rr(g, x - 9, y + 2, 18, 20, 3); g.fill();
+  // turning sails
+  g.save(); g.translate(x, y - 58); g.rotate(G.time * 0.35);
+  for (let i = 0; i < 4; i++) {
+    g.rotate(Math.PI / 2);
+    g.strokeStyle = '#6e4a2c'; g.lineWidth = 4; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(0, 0); g.lineTo(0, -74); g.stroke();
+    g.fillStyle = 'rgba(253,246,223,0.92)';
+    g.beginPath();
+    g.moveTo(2, -72); g.lineTo(26, -64); g.lineTo(24, -30); g.lineTo(2, -34);
+    g.closePath(); g.fill();
+    g.strokeStyle = 'rgba(110,78,44,0.55)'; g.lineWidth = 1.6; g.stroke();
+  }
+  g.restore();
+  g.fillStyle = '#5d3a1e'; g.beginPath(); g.arc(x, y - 58, 7, 0, 6.29); g.fill();
+}
+function drawStoneCircle(g) {
+  const x = 1450, y = 1520;
+  g.fillStyle = 'rgba(120,100,70,0.3)';
+  g.beginPath(); g.ellipse(x, y + 8, 104, 52, 0, 0, 6.29); g.fill();
+  for (let i = 0; i < 9; i++) {
+    const a = i / 9 * Math.PI * 2;
+    const sx = x + Math.cos(a) * 86, sy = y + Math.sin(a) * 42;
+    const h = 34 + hash2(i, 7) * 26;
+    g.fillStyle = 'rgba(20,40,30,0.2)';
+    g.beginPath(); g.ellipse(sx + 4, sy + 6, 15, 5, 0, 0, 6.29); g.fill();
+    g.fillStyle = i % 2 ? '#9aa39b' : '#aeb8ac';
+    rr(g, sx - 10, sy - h, 20, h + 6, 6); g.fill();
+    g.fillStyle = 'rgba(255,255,255,0.22)';
+    rr(g, sx - 10, sy - h, 8, h + 6, 5); g.fill();
+  }
+  g.fillStyle = '#8a5a30';
+  g.beginPath(); g.ellipse(x, y + 4, 20, 8, 0, 0, 6.29); g.fill();
+  g.fillStyle = '#f2d16b';
+  for (let i = 0; i < 6; i++) {
+    g.beginPath(); g.arc(x - 12 + i * 5, y + Math.sin(G.time * 2 + i) * 2, 2.6, 0, 6.29); g.fill();
+  }
+}
+
+function drawWorld(g) {
+  const vx = cam.x - VW / 2, vy = cam.y - VH / 2;
+  g.save();
+  g.translate(-vx, -vy);
+  // terrain
+  g.drawImage(terrain, vx, vy, VW, VH, vx, vy, VW, VH);
+  // animated water: drifting sparkle strokes on visible water tiles
+  const c0 = clamp(Math.floor(vx / TILE), 0, COLS - 1), c1 = clamp(Math.ceil((vx + VW) / TILE), 0, COLS - 1);
+  const r0 = clamp(Math.floor(vy / TILE), 0, ROWS - 1), r1 = clamp(Math.ceil((vy + VH) / TILE), 0, ROWS - 1);
+  g.lineCap = 'round';
+  for (let r = r0; r <= r1; r++) {
+    for (let c = c0; c <= c1; c++) {
+      const t = tiles[r * COLS + c];
+      if (t !== T.DEEP && t !== T.SHALLOW) continue;
+      const h = hash2(c * 1.3, r * 2.9);
+      if (h < 0.45) continue;
+      const ph = (G.time * 0.55 + h * 6.28) % 6.28;
+      const a = 0.1 + 0.16 * (0.5 + 0.5 * Math.sin(ph));
+      g.strokeStyle = 'rgba(220,245,245,' + a.toFixed(3) + ')';
+      g.lineWidth = 2;
+      const x = c * TILE + 3 + h * 8, y = r * TILE + 6 + (h * 37 % 9);
+      g.beginPath(); g.moveTo(x, y); g.quadraticCurveTo(x + 6, y - 2.4, x + 12, y); g.stroke();
+    }
+  }
+  // shallow tint follows the tide: glassy at high water, muddy at low
+  const tide = tideLevel();
+  if (tide < 0.45) {
+    g.fillStyle = 'rgba(146,116,74,' + ((0.45 - tide) * 0.85).toFixed(3) + ')';
+    for (let r = r0; r <= r1; r++)
+      for (let c = c0; c <= c1; c++)
+        if (tiles[r * COLS + c] === T.SHALLOW) g.fillRect(c * TILE, r * TILE, TILE, TILE);
+  }
+  // ripples
+  for (const rp of ripples) {
+    g.strokeStyle = 'rgba(230,248,248,' + (0.5 * (1 - rp.t / 1.4)).toFixed(3) + ')';
+    g.lineWidth = 2;
+    g.beginPath(); g.ellipse(rp.x, rp.y, rp.r + rp.t * 34, (rp.r + rp.t * 34) * 0.42, 0, 0, 6.29); g.stroke();
+  }
+  // click target marker
+  if (player.clickTarget && G.mode === 'play') {
+    const p = player.clickTarget, pu = 1 + Math.sin(G.time * 6) * 0.18;
+    g.strokeStyle = 'rgba(253,246,223,0.9)'; g.lineWidth = 2.6;
+    g.beginPath(); g.ellipse(p.x, p.y, 15 * pu, 7 * pu, 0, 0, 6.29); g.stroke();
+    g.fillStyle = '#b5502f';
+    g.beginPath(); g.arc(p.x, p.y - 3, 3.6, 0, 6.29); g.fill();
+  }
+  // reeds
+  g.lineCap = 'round';
+  for (const rd of reeds) {
+    if (rd.x < vx - 30 || rd.x > vx + VW + 30 || rd.y < vy - 40 || rd.y > vy + VH + 30) continue;
+    const sway = Math.sin(G.time * 1.3 + rd.ph) * 3;
+    g.strokeStyle = 'rgba(70,110,58,0.85)'; g.lineWidth = 2.2;
+    for (let k = -1; k <= 1; k++) {
+      g.beginPath(); g.moveTo(rd.x + k * 4, rd.y + 4);
+      g.quadraticCurveTo(rd.x + k * 4 + sway * 0.5, rd.y - 12 * rd.s, rd.x + k * 5 + sway, rd.y - 22 * rd.s);
+      g.stroke();
+    }
+    g.fillStyle = '#8a6a3d';
+    g.beginPath(); g.ellipse(rd.x + sway, rd.y - 23 * rd.s, 2.6, 5.5, sway * 0.04, 0, 6.29); g.fill();
+  }
+  // shells
+  for (const s of shells) {
+    if (s.got || s.x < vx - 40 || s.x > vx + VW + 40 || s.y < vy - 40 || s.y > vy + VH + 40) continue;
+    const bob = Math.sin(G.time * 2.4 + s.ph) * 2.4;
+    const glow = g.createRadialGradient(s.x, s.y + bob, 1, s.x, s.y + bob, 24);
+    glow.addColorStop(0, 'rgba(246,201,212,0.55)'); glow.addColorStop(1, 'rgba(246,201,212,0)');
+    g.fillStyle = glow; g.beginPath(); g.arc(s.x, s.y + bob, 24, 0, 6.29); g.fill();
+    g.fillStyle = '#f6c9d4';
+    g.beginPath();
+    g.moveTo(s.x, s.y + 7 + bob);
+    g.quadraticCurveTo(s.x - 11, s.y - 3 + bob, s.x - 6, s.y - 9 + bob);
+    g.quadraticCurveTo(s.x, s.y - 13 + bob, s.x + 6, s.y - 9 + bob);
+    g.quadraticCurveTo(s.x + 11, s.y - 3 + bob, s.x, s.y + 7 + bob);
+    g.fill();
+    g.strokeStyle = 'rgba(180,110,130,0.8)'; g.lineWidth = 1.6;
+    for (const a of [-0.7, -0.35, 0, 0.35, 0.7]) {
+      g.beginPath(); g.moveTo(s.x, s.y + 6 + bob);
+      g.lineTo(s.x + Math.sin(a) * 9, s.y - 8 + bob + Math.abs(a) * 4); g.stroke();
+    }
+  }
+  // y-sorted scenery + people
+  const drawables = [];
+  for (const h of houses) if (h.x > vx - 160 && h.x < vx + VW + 160 && h.y > vy - 160 && h.y < vy + VH + 160)
+    drawables.push({ y: h.y + h.h / 2, fn: () => drawHouse(g, h) });
+  for (const t of trees) if (t.x > vx - 70 && t.x < vx + VW + 70 && t.y > vy - 110 && t.y < vy + VH + 70)
+    drawables.push({ y: t.y, fn: () => drawTree(g, t) });
+  for (const r of rocks) if (r.x > vx - 50 && r.x < vx + VW + 50 && r.y > vy - 50 && r.y < vy + VH + 50)
+    drawables.push({ y: r.y, fn: () => {
+      g.fillStyle = 'rgba(20,40,30,0.2)';
+      g.beginPath(); g.ellipse(r.x + 4, r.y + 6, 15 * r.s, 5 * r.s, 0, 0, 6.29); g.fill();
+      g.fillStyle = '#92969a';
+      g.beginPath();
+      g.moveTo(r.x - 14 * r.s, r.y + 6 * r.s);
+      g.lineTo(r.x - 8 * r.s, r.y - 9 * r.s);
+      g.lineTo(r.x + 4 * r.s, r.y - 13 * r.s);
+      g.lineTo(r.x + 14 * r.s, r.y + 2 * r.s);
+      g.lineTo(r.x + 9 * r.s, r.y + 7 * r.s);
+      g.closePath(); g.fill();
+      g.fillStyle = 'rgba(255,255,255,0.25)';
+      g.beginPath(); g.moveTo(r.x - 8 * r.s, r.y - 9 * r.s); g.lineTo(r.x + 4 * r.s, r.y - 13 * r.s); g.lineTo(r.x + 6 * r.s, r.y - 2 * r.s); g.lineTo(r.x - 3 * r.s, r.y - 1 * r.s); g.closePath(); g.fill();
+    } });
+  for (const s of stalls) drawables.push({ y: s.y + 28, fn: () => drawStall(g, s) });
+  for (const l of lanterns) if (l.x > vx - 80 && l.x < vx + VW + 80 && l.y > vy - 80 && l.y < vy + VH + 80)
+    drawables.push({ y: l.y + 12, fn: () => drawLantern(g, l) });
+  for (const sg of signs) drawables.push({ y: sg.y, fn: () => {
+    g.strokeStyle = '#6e4a2c'; g.lineWidth = 4; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(sg.x, sg.y + 14); g.lineTo(sg.x, sg.y - 18); g.stroke();
+    g.font = '700 11px ' + FONT;
+    const w = g.measureText(sg.text).width + 16;
+    g.fillStyle = '#8a6540'; rr(g, sg.x - w / 2, sg.y - 36, w, 20, 5); g.fill();
+    g.fillStyle = '#fdf6df'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(sg.text, sg.x, sg.y - 25);
+  } });
+  drawables.push({ y: 392, fn: () => drawShrine(g) });
+  drawables.push({ y: 1071, fn: () => drawBeacon(g) });
+  drawables.push({ y: 1696, fn: () => drawWindmill(g) });
+  drawables.push({ y: 1576, fn: () => drawStoneCircle(g) });
+  const obj = objective();
+  for (const n of NPCS) {
+    drawables.push({ y: n.y + 14, fn: () => {
+      drawPerson(g, n.x, n.y, { coat: n.coat, hat: n.hat, skin: n.skin, dir: player.x >= n.x ? 1 : -1 });
+      // name plate when close, quest marker when relevant
+      const d = Math.hypot(player.x - n.x, player.y - n.y);
+      if (G.mode !== 'title' && (d < 260 || (obj && obj.npc.id === n.id))) {
+        g.font = '700 12.5px ' + FONT;
+        const w = g.measureText(n.name).width + 16;
+        g.fillStyle = 'rgba(24,44,50,0.78)';
+        rr(g, n.x - w / 2, n.y - 72, w, 20, 9); g.fill();
+        g.fillStyle = '#fdf6df'; g.textAlign = 'center'; g.textBaseline = 'middle';
+        g.fillText(n.name, n.x, n.y - 61);
+      }
+      if (obj && obj.npc.id === n.id && G.mode !== 'title') {
+        const bobY = Math.sin(G.time * 3.2) * 4;
+        g.fillStyle = '#f2d16b';
+        g.strokeStyle = '#8a5a1d'; g.lineWidth = 2;
+        g.beginPath(); g.arc(n.x, n.y - 96 + bobY, 13, 0, 6.29); g.fill(); g.stroke();
+        g.fillStyle = '#7a4a12';
+        g.font = '900 16px ' + FONT; g.textAlign = 'center'; g.textBaseline = 'middle';
+        g.fillText(G.carrying ? '\u2709' : '!', n.x, n.y - 95 + bobY);
+      }
+    } });
+  }
+  if (player.mode === 'foot') {
+    drawables.push({ y: boat.y + 10, fn: () => drawBoat(g, boat.x, boat.y, boat.angle, false) });
+    drawables.push({ y: player.y + 14, fn: () => drawPerson(g, player.x, player.y, {
+      coat: '#b5502f', hat: '#f2e3c2', skin: '#e8b48c', dir: player.dir,
+      moving: player.moving, walkPh: player.walkPh, satchel: true,
+    }) });
+  } else {
+    drawables.push({ y: player.y + 12, fn: () => drawBoat(g, player.x, player.y, boat.angle, true) });
+  }
+  drawables.sort((a, b) => a.y - b.y);
+  for (const d of drawables) d.fn();
+  // particles
+  for (const p of particles) {
+    g.globalAlpha = clamp(1 - p.t / p.life, 0, 1);
+    g.fillStyle = p.color;
+    g.beginPath(); g.arc(p.x, p.y, p.r, 0, 6.29); g.fill();
+  }
+  g.globalAlpha = 1;
+  // birds
+  g.strokeStyle = 'rgba(30,50,58,0.75)'; g.lineWidth = 2.2; g.lineCap = 'round';
+  for (const b of birds) {
+    if (b.x < vx - 40 || b.x > vx + VW + 40 || b.y < vy - 40 || b.y > vy + VH + 40) continue;
+    const flap = Math.sin(G.time * 9 + b.ph * 7) * 5;
+    g.beginPath();
+    g.moveTo(b.x - 9, b.y + flap * 0.4);
+    g.quadraticCurveTo(b.x - 3, b.y - 3 - flap, b.x, b.y);
+    g.quadraticCurveTo(b.x + 3, b.y - 3 - flap, b.x + 9, b.y + flap * 0.4);
+    g.stroke();
+  }
+  // drifting fog patches over marsh and lagoon
+  for (let i = 0; i < 14; i++) {
+    const fx = ((hash2(i, 41) * WORLD_W + G.time * (6 + i)) % (WORLD_W + 500)) - 250;
+    const fy = hash2(i, 97) * WORLD_H;
+    if (fx < vx - 320 || fx > vx + VW + 320 || fy < vy - 160 || fy > vy + VH + 160) continue;
+    const fg = g.createRadialGradient(fx, fy, 10, fx, fy, 190);
+    fg.addColorStop(0, 'rgba(240,248,246,0.16)'); fg.addColorStop(1, 'rgba(240,248,246,0)');
+    g.fillStyle = fg;
+    g.beginPath(); g.ellipse(fx, fy, 230, 74, 0, 0, 6.29); g.fill();
+  }
+  g.restore();
+  drawLighting(g);
+}
+function drawLighting(g) {
+  const t = G.dayT;
+  // keyframes: [time, rgba overlay]
+  const keysL = [
+    [0.0, [16, 24, 64, 0.52]], [0.2, [40, 44, 92, 0.42]], [0.3, [255, 170, 110, 0.20]],
+    [0.42, [255, 240, 200, 0.0]], [0.62, [255, 240, 200, 0.0]], [0.74, [255, 140, 80, 0.26]],
+    [0.84, [70, 50, 110, 0.4]], [1.0, [16, 24, 64, 0.52]],
+  ];
+  let a = keysL[0], b = keysL[keysL.length - 1];
+  for (let i = 0; i < keysL.length - 1; i++) {
+    if (t >= keysL[i][0] && t <= keysL[i + 1][0]) { a = keysL[i]; b = keysL[i + 1]; break; }
+  }
+  const f = (t - a[0]) / Math.max(0.0001, b[0] - a[0]);
+  const c = a[1].map((v, i) => lerp(v, b[1][i], f));
+  if (c[3] > 0.01) {
+    g.fillStyle = 'rgba(' + Math.round(c[0]) + ',' + Math.round(c[1]) + ',' + Math.round(c[2]) + ',' + c[3].toFixed(3) + ')';
+    g.fillRect(0, 0, VW, VH);
+  }
+  // fireflies at dusk and night
+  const nightness = clamp(c[3] * 2.2 - 0.25, 0, 1);
+  if (nightness > 0.05) {
+    const vx = cam.x - VW / 2, vy = cam.y - VH / 2;
+    for (const ffly of fireflies) {
+      const x = ffly.x + Math.sin(G.time * 0.7 + ffly.ph) * 26 - vx;
+      const y = ffly.y + Math.cos(G.time * 0.55 + ffly.ph * 2) * 18 - vy;
+      if (x < -20 || x > VW + 20 || y < -20 || y > VH + 20) continue;
+      const tw = 0.5 + 0.5 * Math.sin(G.time * 2.6 + ffly.ph * 9);
+      g.fillStyle = 'rgba(255,236,150,' + (nightness * tw * 0.9).toFixed(3) + ')';
+      g.beginPath(); g.arc(x, y, 2.2, 0, 6.29); g.fill();
+      g.fillStyle = 'rgba(255,236,150,' + (nightness * tw * 0.22).toFixed(3) + ')';
+      g.beginPath(); g.arc(x, y, 7, 0, 6.29); g.fill();
+    }
+  }
+  // vignette
+  const vg = g.createRadialGradient(VW / 2, VH / 2, Math.min(VW, VH) * 0.42, VW / 2, VH / 2, Math.max(VW, VH) * 0.78);
+  vg.addColorStop(0, 'rgba(8,26,32,0)'); vg.addColorStop(1, 'rgba(8,26,32,0.34)');
+  g.fillStyle = vg; g.fillRect(0, 0, VW, VH);
+}
+
+/* ---------------- HUD ---------------- */
+function minimapRect() { return { x: VW - 236, y: 18, w: 218, h: 164 }; }
+function drawMinimap(g) {
+  const m = minimapRect();
+  panel(g, m.x - 6, m.y - 6, m.w + 12, m.h + 12, 0.92);
+  g.save();
+  rr(g, m.x, m.y, m.w, m.h, 9); g.clip();
+  g.drawImage(terrain, 0, 0, WORLD_W, WORLD_H, m.x, m.y, m.w, m.h);
+  const sx = m.w / WORLD_W, sy = m.h / WORLD_H;
+  // place dots
+  for (const p of PLACES) {
+    g.fillStyle = 'rgba(253,246,223,0.95)';
+    g.beginPath(); g.arc(m.x + p.x * sx, m.y + p.y * sy, 3, 0, 6.29); g.fill();
+    g.strokeStyle = 'rgba(90,60,30,0.8)'; g.lineWidth = 1.2; g.stroke();
+  }
+  // objective marker + route
+  const obj = objective();
+  if (obj) {
+    g.strokeStyle = 'rgba(181,80,47,0.85)'; g.lineWidth = 2;
+    g.setLineDash([5, 5]);
+    g.beginPath();
+    g.moveTo(m.x + player.x * sx, m.y + player.y * sy);
+    g.lineTo(m.x + obj.npc.x * sx, m.y + obj.npc.y * sy);
+    g.stroke(); g.setLineDash([]);
+    const pu = 1 + Math.sin(G.time * 4) * 0.25;
+    g.fillStyle = '#f2d16b';
+    g.beginPath(); g.arc(m.x + obj.npc.x * sx, m.y + obj.npc.y * sy, 6.5 * pu, 0, 6.29); g.fill();
+    g.strokeStyle = '#8a5a1d'; g.lineWidth = 1.8; g.stroke();
+    g.fillStyle = '#7a4a12'; g.font = '900 9px ' + FONT;
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText('!', m.x + obj.npc.x * sx, m.y + obj.npc.y * sy + 0.5);
+  }
+  // player arrow
+  g.save();
+  g.translate(m.x + player.x * sx, m.y + player.y * sy);
+  g.rotate(player.face);
+  g.fillStyle = '#b5502f';
+  g.beginPath(); g.moveTo(8, 0); g.lineTo(-5.5, -5); g.lineTo(-3, 0); g.lineTo(-5.5, 5); g.closePath(); g.fill();
+  g.strokeStyle = '#fdf6df'; g.lineWidth = 1.4; g.stroke();
+  g.restore();
+  g.restore();
+  g.font = '700 11px ' + FONT; g.fillStyle = 'rgba(90,60,30,0.85)';
+  g.textAlign = 'right'; g.textBaseline = 'top';
+  g.fillText('M — full map', m.x + m.w, m.y + m.h + 10);
+}
+function drawHUD(g) {
+  const obj = objective();
+  // quest tracker
+  panel(g, 18, 18, 372, obj ? 118 : 84);
+  g.textAlign = 'left'; g.textBaseline = 'top';
+  g.fillStyle = '#b5502f'; g.font = '800 12px ' + FONT;
+  g.fillText('TIDEPOST DELTA · FESTIVAL ROUTE', 36, 32);
+  if (obj) {
+    g.fillStyle = '#2c2118'; g.font = '800 19px ' + SERIF;
+    g.fillText(obj.q.title, 36, 50);
+    g.font = '600 14.5px ' + FONT; g.fillStyle = '#4a3a28';
+    const d = Math.round(Math.hypot(obj.npc.x - player.x, obj.npc.y - player.y) / 10);
+    g.fillText(obj.verb + ' ' + obj.npc.name + ' · ' + d + ' paces', 36, 78);
+    g.font = '500 12.5px ' + FONT; g.fillStyle = '#7a6547';
+    wrapText(g, G.carrying ? obj.q.hint : 'Press E to talk and collect the letter.', 36, 100, 340, 16, 2);
+  } else {
+    g.fillStyle = '#2c2118'; g.font = '800 19px ' + SERIF;
+    g.fillText('Route complete', 36, 50);
+  }
+  drawMinimap(g);
+  // satchel + shells + tide/day clock, bottom left (hidden under dialogue)
+  if (G.mode !== 'dialogue') { panel(g, 18, VH - 96, 372, 78);
+  g.textAlign = 'left'; g.textBaseline = 'top';
+  // letter icon
+  g.fillStyle = G.carrying ? '#fdf6df' : 'rgba(253,246,223,0.4)';
+  rr(g, 36, VH - 76, 34, 24, 3); g.fill();
+  g.strokeStyle = '#8a6540'; g.lineWidth = 1.8; rr(g, 36, VH - 76, 34, 24, 3); g.stroke();
+  g.beginPath(); g.moveTo(36, VH - 76); g.lineTo(53, VH - 62); g.lineTo(70, VH - 76); g.stroke();
+  if (G.carrying) { g.fillStyle = '#b5502f'; g.beginPath(); g.arc(53, VH - 63, 4.4, 0, 6.29); g.fill(); }
+  g.fillStyle = '#2c2118'; g.font = '700 14px ' + FONT;
+  g.fillText('Letters ' + G.delivered + ' / ' + QUESTS.length, 82, VH - 78);
+  g.font = '600 13px ' + FONT; g.fillStyle = '#7a4a6b';
+  g.fillText('\u2766 Tide shells ' + G.shellsGot + ' / ' + shells.length, 82, VH - 56);
+  // tide gauge
+  const gx = 238, gy = VH - 74, gw = 132;
+  g.fillStyle = '#4a3a28'; g.font = '700 11.5px ' + FONT;
+  g.fillText(tideName().toUpperCase() + ' · ' + dayName().toUpperCase(), gx, gy - 2);
+  g.fillStyle = 'rgba(49,85,107,0.25)'; rr(g, gx, gy + 16, gw, 10, 5); g.fill();
+  const tg = g.createLinearGradient(gx, 0, gx + gw, 0);
+  tg.addColorStop(0, '#7fb5c9'); tg.addColorStop(1, '#1d6a7d');
+  g.fillStyle = tg; rr(g, gx, gy + 16, Math.max(10, gw * tideLevel()), 10, 5); g.fill();
+  g.fillStyle = '#7a6547'; g.font = '500 10.5px ' + FONT;
+  g.fillText('shallow cuts: ' + (tideLevel() > 0.62 ? 'sailable' : tideLevel() < 0.42 ? 'walkable mud' : 'changing\u2026'), gx, gy + 30); }
+  // controls hint
+  g.font = '600 12px ' + FONT; g.fillStyle = 'rgba(253,246,223,0.92)';
+  g.textAlign = 'right'; g.textBaseline = 'bottom';
+  g.shadowColor = 'rgba(8,26,32,0.6)'; g.shadowBlur = 5;
+  g.fillText('WASD move · E talk / boat · Shift hurry · M map · H help', VW - 18, VH - 14);
+  g.shadowBlur = 0;
+  // interact prompt
+  const p = interactPrompt();
+  if (p) {
+    g.font = '700 15px ' + FONT;
+    const w = g.measureText(p.label).width + 74;
+    panel(g, VW / 2 - w / 2, VH - 118, w, 42);
+    g.fillStyle = '#b5502f'; rr(g, VW / 2 - w / 2 + 10, VH - 110, 26, 26, 7); g.fill();
+    g.fillStyle = '#fdf6df'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = '900 15px ' + FONT;
+    g.fillText('E', VW / 2 - w / 2 + 23, VH - 96);
+    g.fillStyle = '#2c2118'; g.textAlign = 'left'; g.font = '700 15px ' + FONT;
+    g.fillText(p.label, VW / 2 - w / 2 + 46, VH - 96);
+  }
+  // toast
+  if (G.toastT > 0 && G.toast) {
+    g.font = '600 15px ' + FONT;
+    const w = Math.min(VW - 80, g.measureText(G.toast).width + 44);
+    g.globalAlpha = clamp(G.toastT, 0, 1);
+    panel(g, VW / 2 - w / 2, 22, w, 44);
+    g.fillStyle = '#2c2118'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(G.toast, VW / 2, 45);
+    g.globalAlpha = 1;
+  }
+  // objective edge arrow
+  if (obj && G.mode === 'play') {
+    const sx = obj.npc.x - cam.x + VW / 2, sy = obj.npc.y - cam.y + VH / 2;
+    if (sx < 30 || sx > VW - 30 || sy < 30 || sy > VH - 30) {
+      const cx = clamp(sx, 52, VW - 52), cy = clamp(sy, 150, VH - 150);
+      const ang = Math.atan2(sy - VH / 2, sx - VW / 2);
+      g.save(); g.translate(cx, cy); g.rotate(ang);
+      g.fillStyle = '#f2d16b'; g.strokeStyle = '#8a5a1d'; g.lineWidth = 2;
+      g.beginPath(); g.moveTo(17, 0); g.lineTo(-9, -10); g.lineTo(-4, 0); g.lineTo(-9, 10); g.closePath();
+      g.fill(); g.stroke(); g.restore();
+    }
+  }
+}
+function drawDialogue(g) {
+  const d = G.dialogue;
+  if (!d) return;
+  const w = Math.min(880, VW - 60), h = 168;
+  const x = VW / 2 - w / 2, y = VH - h - 26;
+  panel(g, x, y, w, h, 0.97);
+  // portrait
+  const px = x + 72, py = y + 78;
+  g.fillStyle = '#dcebe4';
+  g.beginPath(); g.arc(px, py, 52, 0, 6.29); g.fill();
+  g.strokeStyle = 'rgba(122,84,44,0.6)'; g.lineWidth = 3; g.stroke();
+  g.save();
+  g.beginPath(); g.arc(px, py, 50, 0, 6.29); g.clip();
+  drawPerson(g, px, py + 34, { coat: d.npc.coat, hat: d.npc.hat, skin: d.npc.skin, dir: 1, scale: 1.9 });
+  g.restore();
+  g.textAlign = 'left'; g.textBaseline = 'top';
+  g.fillStyle = '#b5502f'; g.font = '800 13px ' + FONT;
+  g.fillText(d.npc.role.toUpperCase(), x + 146, y + 24);
+  g.fillStyle = '#2c2118'; g.font = '800 24px ' + SERIF;
+  g.fillText(d.npc.name, x + 146, y + 42);
+  g.font = '500 18.5px ' + FONT; g.fillStyle = '#3d2f20';
+  const shown = d.lines[d.idx].slice(0, Math.floor(d.chars));
+  wrapText(g, shown, x + 146, y + 80, w - 182, 26, 3);
+  // advance hint
+  const done = d.chars >= d.lines[d.idx].length;
+  g.font = '700 13px ' + FONT; g.fillStyle = done ? '#b5502f' : '#a08a68';
+  g.textAlign = 'right';
+  g.fillText((d.idx + 1) + ' / ' + d.lines.length + '   ' + (done ? 'E / click \u25b8' : '\u2026'), x + w - 22, y + h - 30);
+}
+function drawFullMap(g) {
+  g.fillStyle = 'rgba(13,43,51,0.72)'; g.fillRect(0, 0, VW, VH);
+  const mw = Math.min(VW - 90, (VH - 130) * WORLD_W / WORLD_H);
+  const mh = mw * WORLD_H / WORLD_W;
+  const x = VW / 2 - mw / 2, y = VH / 2 - mh / 2 + 8;
+  panel(g, x - 16, y - 52, mw + 32, mh + 86, 0.98);
+  g.textAlign = 'left'; g.textBaseline = 'top';
+  g.fillStyle = '#2c2118'; g.font = '800 26px ' + SERIF;
+  g.fillText('The Tidepost Delta', x, y - 42);
+  g.font = '600 13px ' + FONT; g.fillStyle = '#7a6547'; g.textAlign = 'right';
+  g.fillText(tideName() + ' · ' + dayName() + ' · M / click to close', x + mw, y - 34);
+  g.save();
+  rr(g, x, y, mw, mh, 10); g.clip();
+  g.drawImage(terrain, 0, 0, WORLD_W, WORLD_H, x, y, mw, mh);
+  const sx = mw / WORLD_W, sy = mh / WORLD_H;
+  // route
+  const obj = objective();
+  if (obj) {
+    g.strokeStyle = 'rgba(181,80,47,0.9)'; g.lineWidth = 3; g.setLineDash([8, 7]);
+    g.beginPath();
+    g.moveTo(x + player.x * sx, y + player.y * sy);
+    g.lineTo(x + obj.npc.x * sx, y + obj.npc.y * sy);
+    g.stroke(); g.setLineDash([]);
+  }
+  for (const d of DOCKS) {
+    g.fillStyle = '#31556b';
+    g.beginPath(); g.arc(x + d.land[0] * sx, y + d.land[1] * sy, 4.5, 0, 6.29); g.fill();
+    g.strokeStyle = '#fdf6df'; g.lineWidth = 1.6; g.stroke();
+  }
+  for (const p of PLACES) {
+    g.fillStyle = '#fdf6df';
+    g.beginPath(); g.arc(x + p.x * sx, y + p.y * sy, 5, 0, 6.29); g.fill();
+    g.strokeStyle = '#7a542c'; g.lineWidth = 2; g.stroke();
+    g.font = '800 14px ' + FONT; g.textAlign = 'center'; g.textBaseline = 'bottom';
+    g.shadowColor = 'rgba(253,246,223,0.9)'; g.shadowBlur = 5;
+    g.fillStyle = '#2c2118';
+    g.fillText(p.name, x + p.x * sx, y + p.y * sy - 9);
+    g.shadowBlur = 0;
+  }
+  if (obj) {
+    const pu = 1 + Math.sin(G.time * 4) * 0.22;
+    g.fillStyle = '#f2d16b';
+    g.beginPath(); g.arc(x + obj.npc.x * sx, y + obj.npc.y * sy, 13 * pu, 0, 6.29); g.fill();
+    g.strokeStyle = '#8a5a1d'; g.lineWidth = 2.4; g.stroke();
+    g.fillStyle = '#7a4a12'; g.font = '900 16px ' + FONT;
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText('!', x + obj.npc.x * sx, y + obj.npc.y * sy + 1);
+  }
+  g.save();
+  g.translate(x + player.x * sx, y + player.y * sy);
+  g.rotate(player.face);
+  g.fillStyle = '#b5502f';
+  g.beginPath(); g.moveTo(13, 0); g.lineTo(-8, -8); g.lineTo(-4.5, 0); g.lineTo(-8, 8); g.closePath(); g.fill();
+  g.strokeStyle = '#fdf6df'; g.lineWidth = 2; g.stroke();
+  g.restore();
+  g.restore();
+  g.font = '600 13.5px ' + FONT; g.fillStyle = '#4a3a28'; g.textAlign = 'left'; g.textBaseline = 'top';
+  g.fillText('Blue dots are docks — board or step ashore there. The dashed line is your letter\u2019s route.', x, y + mh + 12);
+}
+function drawTitle(g) {
+  // the living world behind, dimmed at the edges
+  const grad = g.createLinearGradient(0, 0, 0, VH);
+  grad.addColorStop(0, 'rgba(13,43,51,0.42)');
+  grad.addColorStop(0.45, 'rgba(13,43,51,0.05)');
+  grad.addColorStop(1, 'rgba(13,43,51,0.55)');
+  g.fillStyle = grad; g.fillRect(0, 0, VW, VH);
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = '800 17px ' + FONT; g.fillStyle = '#f2d16b';
+  g.shadowColor = 'rgba(8,26,32,0.7)'; g.shadowBlur = 8;
+  g.fillText('A N   O P E N - W O R L D   M A I L   R O U T E', VW / 2, VH * 0.155);
+  g.font = '900 ' + Math.min(96, VW * 0.085) + 'px ' + SERIF;
+  g.fillStyle = '#fdf6df';
+  g.shadowBlur = 16;
+  g.fillText('Tidepost Delta', VW / 2, VH * 0.245);
+  g.font = 'italic 600 ' + Math.min(23, VW * 0.02) + 'px ' + SERIF;
+  g.fillStyle = '#ffe9c4';
+  g.fillText('Seven letters. Seven neighbours. One delta, ruled by the tide.', VW / 2, VH * 0.335);
+  g.shadowBlur = 0;
+  // feature chips
+  const chips = ['Sail & walk', 'Living tide', 'Day & night', 'Full map', '7-letter quest'];
+  g.font = '700 13.5px ' + FONT;
+  const widths = chips.map(c => g.measureText(c).width + 30);
+  let cx = VW / 2 - widths.reduce((a, b) => a + b + 10, -10) / 2;
+  chips.forEach((c, i) => {
+    g.fillStyle = 'rgba(24,44,50,0.72)';
+    rr(g, cx, VH * 0.395, widths[i], 30, 15); g.fill();
+    g.strokeStyle = 'rgba(242,209,107,0.65)'; g.lineWidth = 1.6;
+    rr(g, cx, VH * 0.395, widths[i], 30, 15); g.stroke();
+    g.fillStyle = '#fdf6df'; g.textAlign = 'center';
+    g.fillText(c, cx + widths[i] / 2, VH * 0.395 + 16);
+    cx += widths[i] + 10;
+  });
+  // start button
+  const bx = VW / 2 - 150, by = VH * 0.66;
+  const hover = mouse.x > bx && mouse.x < bx + 300 && mouse.y > by && mouse.y < by + 58;
+  g.save();
+  g.shadowColor = 'rgba(8,26,32,0.5)'; g.shadowBlur = 18; g.shadowOffsetY = 5;
+  g.fillStyle = hover ? '#c95f38' : '#b5502f';
+  rr(g, bx, by, 300, 58, 16); g.fill();
+  g.restore();
+  g.strokeStyle = 'rgba(253,246,223,0.75)'; g.lineWidth = 2;
+  rr(g, bx, by, 300, 58, 16); g.stroke();
+  g.fillStyle = '#fdf6df'; g.font = '800 21px ' + FONT; g.textAlign = 'center';
+  g.fillText('\u2709  Begin the route', VW / 2, by + 30);
+  g.font = '600 14px ' + FONT; g.fillStyle = 'rgba(253,246,223,0.95)';
+  g.shadowColor = 'rgba(8,26,32,0.7)'; g.shadowBlur = 6;
+  g.fillText('WASD / arrows or click to move · E talk & board the boat · M map · Shift hurry', VW / 2, VH * 0.66 + 92);
+  g.fillText('Collect each letter, deliver it, and gather tide shells along the way.', VW / 2, VH * 0.66 + 118);
+  g.shadowBlur = 0;
+}
+function drawOverlayPanel(g, title, lines) {
+  g.fillStyle = 'rgba(13,43,51,0.62)'; g.fillRect(0, 0, VW, VH);
+  const w = Math.min(620, VW - 60), h = 120 + lines.length * 30;
+  const x = VW / 2 - w / 2, y = VH / 2 - h / 2;
+  panel(g, x, y, w, h, 0.98);
+  g.textAlign = 'center'; g.textBaseline = 'top';
+  g.fillStyle = '#2c2118'; g.font = '800 32px ' + SERIF;
+  g.fillText(title, VW / 2, y + 28);
+  g.font = '500 16.5px ' + FONT; g.fillStyle = '#4a3a28';
+  lines.forEach((ln, i) => g.fillText(ln, VW / 2, y + 84 + i * 30));
+}
+function drawDone(g) {
+  g.fillStyle = 'rgba(13,43,51,0.45)'; g.fillRect(0, 0, VW, VH);
+  const w = Math.min(640, VW - 60), h = 430;
+  const x = VW / 2 - w / 2, y = VH / 2 - h / 2;
+  panel(g, x, y, w, h, 0.98);
+  g.textAlign = 'center'; g.textBaseline = 'top';
+  g.fillStyle = '#b5502f'; g.font = '800 14px ' + FONT;
+  g.fillText('THE FESTIVAL BELL RINGS', VW / 2, y + 34);
+  g.fillStyle = '#2c2118'; g.font = '900 44px ' + SERIF;
+  g.fillText('Route Complete', VW / 2, y + 58);
+  g.font = 'italic 600 17px ' + SERIF; g.fillStyle = '#7a6547';
+  g.fillText('Seven letters delivered. The delta is stitched back together.', VW / 2, y + 118);
+  const mins = Math.floor(G.time / 60), secs = Math.floor(G.time % 60);
+  const stats = [
+    ['Letters delivered', G.delivered + ' / ' + QUESTS.length],
+    ['Tide shells gathered', G.shellsGot + ' / ' + shells.length],
+    ['Time on the route', mins + 'm ' + String(secs).padStart(2, '0') + 's'],
+    ['Courier rank', G.shellsGot >= 20 ? 'Legend of the Delta' : G.shellsGot >= 12 ? 'Tide Reader' : G.shellsGot >= 6 ? 'Channel Runner' : 'Festival Courier'],
+  ];
+  stats.forEach(([k, v], i) => {
+    const yy = y + 168 + i * 42;
+    g.textAlign = 'left'; g.font = '600 16px ' + FONT; g.fillStyle = '#7a6547';
+    g.fillText(k, x + 70, yy);
+    g.textAlign = 'right'; g.font = '800 18px ' + FONT; g.fillStyle = '#2c2118';
+    g.fillText(v, x + w - 70, yy);
+  });
+  const bx = VW / 2 - 150, by = y + h - 84;
+  g.fillStyle = '#b5502f'; rr(g, bx, by, 300, 54, 15); g.fill();
+  g.fillStyle = '#fdf6df'; g.font = '800 19px ' + FONT; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText('Walk the route again', VW / 2, by + 28);
+}
+function render() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawWorld(ctx);
+  if (G.mode === 'title') { drawTitle(ctx); return; }
+  drawHUD(ctx);
+  if (G.mode === 'dialogue') drawDialogue(ctx);
+  if (G.mode === 'map') drawFullMap(ctx);
+  if (G.mode === 'pause') drawOverlayPanel(ctx, 'Paused', [
+    'The tide waits for no one, but it will wait for you.',
+    '', 'Esc / P / click — keep walking', 'M — map      H — help      N — sound',
+  ]);
+  if (G.mode === 'help') drawOverlayPanel(ctx, 'Courier\u2019s Handbook', [
+    'WASD / arrows — move        Click — walk or sail there',
+    'E — talk, board the boat, step ashore at a dock',
+    'Shift — hurry / row harder        M — full map',
+    'Follow the gold marker and the dashed route.',
+    'Shallow cuts: sail them at high tide, walk the mud at low.',
+    'Gather pink tide shells. Deliver all seven letters.',
+  ]);
+  if (G.mode === 'done') drawDone(ctx);
+}
+
+/* ---------------- screenshot scenes & test hooks ----------------
+   ?shot=title|village|boat|map stages a deterministic scene for
+   the entry screenshots. Normal play never uses these. */
+function stageShot(name) {
+  if (name === 'title') {
+    G.mode = 'title'; G.dayT = 0.72; G.tideT = 0.55;
+    player.x = 760; player.y = 1080; cam.x = 760; cam.y = 1010;
+  } else if (name === 'village') {
+    G.mode = 'play'; G.dayT = 0.44; G.tideT = 0.6;
+    player.x = 648; player.y = 948; player.dir = 1; cam.x = 705; cam.y = 950;
+    G.carrying = false;
+    startDialogue(npcById('wren'), QUESTS[0].give);
+    G.dialogue.chars = 9999;
+  } else if (name === 'boat') {
+    G.mode = 'play'; G.dayT = 0.755; G.tideT = 0.8;
+    G.quest = 3; G.carrying = true; G.delivered = 3; G.shellsGot = 9;
+    player.mode = 'boat'; player.x = 1905; player.y = 712; player.moving = true; player.walkPh = 2.2;
+    boat.x = player.x; boat.y = player.y; boat.angle = 0.32;
+    cam.x = 1935; cam.y = 715;
+    toast('Letter collected: Salt for the Shrine. Sail the north branch.');
+  } else if (name === 'map') {
+    G.mode = 'map'; G.dayT = 0.5; G.tideT = 0.65;
+    G.quest = 2; G.carrying = true; G.delivered = 2; G.shellsGot = 7;
+    player.x = 1500; player.y = 700; cam.x = 1500; cam.y = 700;
+  } else if (name === 'shrine') {
+    G.mode = 'play'; G.dayT = 0.9; G.tideT = 0.85;
+    G.quest = 4; G.carrying = false; G.delivered = 4; G.shellsGot = 13;
+    player.x = 1635; player.y = 430; cam.x = 1680; cam.y = 380;
+  }
+  updateCamera(1);
+}
+if (SHOT) stageShot(SHOT);
+window.__tidepost = {
+  G, player, boat, cam, QUESTS, NPCS, DOCKS, shells,
+  tileAt, passable, tideLevel, objective, interactPrompt,
+  startGame, talkTo, advanceDialogue, stageShot, resetGame,
+  teleport(x, y) { player.x = x; player.y = y; cam.x = x; cam.y = y; },
+};
+
+/* ---------------- main loop ---------------- */
+let lastT = performance.now();
+function frame(now) {
+  const dt = clamp((now - lastT) / 1000, 0, 0.05);
+  lastT = now;
+  update(SHOT ? dt * 0.25 : dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
